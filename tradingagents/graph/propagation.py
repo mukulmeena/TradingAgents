@@ -66,6 +66,22 @@ class Propagator:
             "fundamentals_report": "",
             "sentiment_report": "",
             "news_report": "",
+            # Hybrid quant defaults (ignored by classic research graph)
+            "market_context": {},
+            "feature_snapshot": {},
+            "trade_candidates": [],
+            "selected_candidate": {},
+            "candidate_score": 0.0,
+            "alignment_score": 0.0,
+            "routing_tier": "",
+            "quant_agent_payload": {},
+            "quant_rejection_reason": "",
+            "debate_summary": "",
+            "technical_validation": "",
+            "macro_validation": "",
+            "sentiment_validation": "",
+            "risk_validation": "",
+            "execution_plan": "",
         }
 
     def get_graph_args(self, callbacks: list | None = None) -> dict[str, Any]:

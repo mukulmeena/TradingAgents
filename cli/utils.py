@@ -23,6 +23,43 @@ ANALYST_ORDER = [
 CRYPTO_SUFFIXES = ("-USD", "-USDT", "-USDC", "-BTC", "-ETH")
 
 
+def select_pipeline_mode() -> str:
+    """Choose classic research vs hybrid quant+agent pipeline."""
+    choice = questionary.select(
+        "Select pipeline mode:",
+        choices=[
+            questionary.Choice(
+                "Research (classic analysts → debate)",
+                value="research",
+            ),
+            questionary.Choice(
+                "Hybrid (5m quant setups → LLM validate/debate)",
+                value="hybrid",
+            ),
+        ],
+        style=questionary.Style([("highlighted", "fg:green bold")]),
+    ).ask()
+    return choice or "research"
+
+
+def select_quant_asset_class(detected: AssetType = AssetType.STOCK) -> str:
+    """Asset-class config for ParameterManager (hybrid mode)."""
+    default = "crypto" if detected == AssetType.CRYPTO else "stocks"
+    choice = questionary.select(
+        "Select quant asset class:",
+        choices=[
+            questionary.Choice("Stocks", value="stocks"),
+            questionary.Choice("Crypto", value="crypto"),
+            questionary.Choice("Forex", value="forex"),
+            questionary.Choice("Gold", value="gold"),
+            questionary.Choice("Indices", value="indices"),
+        ],
+        default=default,
+        style=questionary.Style([("highlighted", "fg:green bold")]),
+    ).ask()
+    return choice or default
+
+
 def is_valid_ticker_input(value: str) -> bool:
     """Whether a ticker entry is acceptable (charset + length).
 

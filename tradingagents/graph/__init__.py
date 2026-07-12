@@ -1,6 +1,7 @@
 # TradingAgents/graph/__init__.py
 
 from .conditional_logic import ConditionalLogic
+from .hybrid_setup import HybridGraphSetup
 from .propagation import Propagator
 from .reflection import Reflector
 from .setup import GraphSetup
@@ -11,6 +12,7 @@ __all__ = [
     "TradingAgentsGraph",
     "ConditionalLogic",
     "GraphSetup",
+    "HybridGraphSetup",
     "Propagator",
     "Reflector",
     "SignalProcessor",

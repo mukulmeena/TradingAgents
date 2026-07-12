@@ -1,0 +1,20 @@
+asset_class: indices
+indicators:
+  ema_fast: 9
+  ema_mid: 21
+  ema_slow: 50
+  adx_trend_threshold: 25
+scoring:
+  reject_below: 65
+  full_team_at: 80
+risk:
+  min_risk_reward: 1.5
+strategies:
+  trend_pullback:
+    enabled: true
+  breakout:
+    enabled: true
+  volatility_expansion:
+    enabled: true
+  range_mean_reversion:
+    enabled: false

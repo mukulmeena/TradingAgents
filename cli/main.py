@@ -37,6 +37,8 @@ from cli.utils import (
     select_analysts,
     select_deep_thinking_agent,
     select_llm_provider,
+    select_pipeline_mode,
+    select_quant_asset_class,
     select_research_depth,
     select_shallow_thinking_agent,
 )
@@ -575,16 +577,55 @@ def get_user_selections():
         )
         output_language = ask_output_language()
 
-    # Step 4: Select analysts
-    console.print(
-        create_question_box(
-            "Step 4: Analysts Team", "Select your LLM analyst agents for the analysis"
+    console.print(f"[green]pipeline_mode: {DEFAULT_CONFIG.get('pipeline_mode')}[/green]")
+    # Step 3b: Pipeline mode (research vs hybrid)
+    if os.environ.get("TRADINGAGENTS_PIPELINE_MODE"):
+        pipeline_mode = DEFAULT_CONFIG.get("pipeline_mode", "hybrid")
+        console.print(
+            f"[green]✓ Pipeline mode from environment:[/green] {pipeline_mode}"
         )
-    )
-    selected_analysts = select_analysts(asset_type)
-    console.print(
-        f"[green]Selected analysts:[/green] {', '.join(analyst.value for analyst in selected_analysts)}"
-    )
+    else:
+        console.print(
+            create_question_box(
+                "Step 3b: Pipeline Mode",
+                "Research = classic multi-agent. Hybrid = 5m quant setups, LLMs validate only.",
+            )
+        )
+        pipeline_mode = select_pipeline_mode()
+        console.print(f"[green]Selected pipeline:[/green] {pipeline_mode}")
+
+    quant_asset_class = DEFAULT_CONFIG.get("quant_asset_class", "stocks")
+    if pipeline_mode == "hybrid":
+        if os.environ.get("TRADINGAGENTS_QUANT_ASSET_CLASS"):
+            quant_asset_class = DEFAULT_CONFIG.get("quant_asset_class", "stocks")
+            console.print(
+                f"[green]✓ Quant asset class from environment:[/green] {quant_asset_class}"
+            )
+        else:
+            console.print(
+                create_question_box(
+                    "Step 3c: Quant Asset Class",
+                    "Loads indicator/strategy thresholds for this asset class",
+                )
+            )
+            quant_asset_class = select_quant_asset_class(asset_type)
+
+    # Step 4: Select analysts (skipped in hybrid — agents are fixed by routing tier)
+    if pipeline_mode == "hybrid":
+        selected_analysts = []
+        console.print(
+            "[green]Hybrid mode:[/green] analyst team selected by candidate score gate"
+        )
+    else:
+        console.print(
+            create_question_box(
+                "Step 4: Analysts Team", "Select your LLM analyst agents for the analysis"
+            )
+        )
+        selected_analysts = select_analysts(asset_type)
+        console.print(
+            f"[green]Selected analysts:[/green] {', '.join(analyst.value for analyst in selected_analysts)}"
+        )
 
     # Step 5: Research depth (skipped when both round counts are set via env).
     # Research depth maps to the debate + risk round counts; when both are
@@ -725,6 +766,8 @@ def get_user_selections():
         "openai_reasoning_effort": reasoning_effort,
         "anthropic_effort": anthropic_effort,
         "output_language": output_language,
+        "pipeline_mode": pipeline_mode,
+        "quant_asset_class": quant_asset_class,
     }
 
 
@@ -981,6 +1024,10 @@ def _build_run_config(selections: dict, checkpoint: bool | None) -> dict:
     config["openai_reasoning_effort"] = selections.get("openai_reasoning_effort")
     config["anthropic_effort"] = selections.get("anthropic_effort")
     config["output_language"] = selections.get("output_language", "English")
+    config["pipeline_mode"] = selections.get("pipeline_mode", config.get("pipeline_mode", "research"))
+    config["quant_asset_class"] = selections.get(
+        "quant_asset_class", config.get("quant_asset_class", "stocks")
+    )
     # --checkpoint/--no-checkpoint overrides only when explicitly given; omitting
     # the flag preserves TRADINGAGENTS_CHECKPOINT_ENABLED / the default (#976).
     if checkpoint is not None:
@@ -997,9 +1044,16 @@ def run_analysis(checkpoint: bool | None = None):
     # Create stats callback handler for tracking LLM/tool calls
     stats_handler = StatsCallbackHandler()
 
+    pipeline_mode = (config.get("pipeline_mode") or "research").lower()
+
     # Normalize analyst selection to predefined order (selection is a 'set', order is fixed)
-    selected_set = {analyst.value for analyst in selections["analysts"]}
-    selected_analyst_keys = [a for a in ANALYST_ORDER if a in selected_set]
+    # Hybrid mode uses a fixed agent team gated by score; keep a minimal classic
+    # graph constructor arg for back-compat (classic graph is not invoked).
+    if pipeline_mode == "hybrid":
+        selected_analyst_keys = ["market", "social", "news"]
+    else:
+        selected_set = {analyst.value for analyst in selections["analysts"]}
+        selected_analyst_keys = [a for a in ANALYST_ORDER if a in selected_set]
     analyst_execution_plan = build_analyst_execution_plan(selected_analyst_keys)
     analyst_wall_time_tracker = AnalystWallTimeTracker(analyst_execution_plan)
 

@@ -212,6 +212,8 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
+.cursor/
+
 # Streamlit
 .streamlit/secrets.toml
 
@@ -221,3 +223,4 @@ __marimo__/
 # Enterprise env file (secrets) and generated run reports
 .env.enterprise
 reports/
+journals/

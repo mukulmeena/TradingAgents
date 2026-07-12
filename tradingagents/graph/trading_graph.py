@@ -36,12 +36,23 @@ from tradingagents.reporting import write_report_tree
 
 from .checkpointer import checkpoint_step, clear_checkpoint, get_checkpointer, thread_id
 from .conditional_logic import ConditionalLogic
+from .hybrid_setup import HybridGraphSetup
 from .propagation import Propagator
 from .reflection import Reflector
 from .setup import GraphSetup
 from .signal_processing import SignalProcessor
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_quant_asset_class(config: dict[str, Any], asset_type: str) -> str:
+    """Prefer explicit config; map CLI asset_type → quant asset class as fallback."""
+    explicit = config.get("quant_asset_class")
+    if explicit:
+        return explicit
+    if asset_type == "crypto":
+        return "crypto"
+    return "stocks"
 
 
 class TradingAgentsGraph:
@@ -112,6 +123,10 @@ class TradingAgentsGraph:
             self.tool_nodes,
             self.conditional_logic,
         )
+        self.hybrid_graph_setup = HybridGraphSetup(
+            self.quick_thinking_llm,
+            self.deep_thinking_llm,
+        )
 
         self.propagator = Propagator(
             max_recur_limit=self.config.get("max_recur_limit", 100),
@@ -128,6 +143,7 @@ class TradingAgentsGraph:
         self.workflow = self.graph_setup.setup_graph(selected_analysts)
         self.graph = self.workflow.compile()
         self._checkpointer_ctx = None
+        self._active_graph = self.graph
 
     def _get_provider_kwargs(self) -> dict[str, Any]:
         """Get provider-specific kwargs for LLM client creation."""
@@ -394,10 +410,88 @@ class TradingAgentsGraph:
             tid = thread_id(company_name, str(trade_date))
             args.setdefault("config", {}).setdefault("configurable", {})["thread_id"] = tid
 
+        active_graph = self.graph
+        pipeline_mode = (self.config.get("pipeline_mode") or "research").lower()
+
+        if pipeline_mode == "hybrid":
+            from tradingagents.quant.parameters.manager import ParameterManager
+            from tradingagents.quant.pipeline import (
+                QuantPipeline,
+                build_agent_context_payload,
+            )
+            from tradingagents.quant.schemas import render_quant_rejection
+            from tradingagents.quant.types import RoutingTier
+
+            asset_class = _resolve_quant_asset_class(self.config, asset_type)
+            pm = ParameterManager(self.config.get("quant_config_dir"))
+            quant = QuantPipeline(parameter_manager=pm)
+            quant_result = quant.run(company_name, str(trade_date), asset_class)
+            payload = build_agent_context_payload(quant_result)
+
+            init_agent_state["market_context"] = (
+                quant_result.market_context.model_dump()
+                if quant_result.market_context
+                else {}
+            )
+            init_agent_state["feature_snapshot"] = (
+                quant_result.features_by_tf.get("15m").values
+                if "15m" in quant_result.features_by_tf
+                else {}
+            )
+            init_agent_state["trade_candidates"] = [
+                c.model_dump() for c in quant_result.candidates
+            ]
+            init_agent_state["selected_candidate"] = (
+                quant_result.selected_candidate.model_dump()
+                if quant_result.selected_candidate
+                else {}
+            )
+            init_agent_state["candidate_score"] = (
+                quant_result.selected_candidate.candidate_score
+                if quant_result.selected_candidate
+                else 0.0
+            )
+            init_agent_state["alignment_score"] = quant_result.alignment_score
+            init_agent_state["routing_tier"] = quant_result.routing_tier.value
+            init_agent_state["quant_agent_payload"] = payload
+            init_agent_state["quant_rejection_reason"] = quant_result.rejection_reason
+
+            if quant_result.routing_tier == RoutingTier.REJECT:
+                rejection = render_quant_rejection(quant_result)
+                final_state = {
+                    **init_agent_state,
+                    "final_trade_decision": rejection,
+                    "investment_plan": rejection,
+                    "market_report": rejection,
+                    "trader_investment_plan": "",
+                    "sentiment_report": init_agent_state.get("sentiment_report", ""),
+                    "news_report": init_agent_state.get("news_report", ""),
+                    "fundamentals_report": init_agent_state.get("fundamentals_report", ""),
+                }
+                self.curr_state = final_state
+                self._log_state(trade_date, final_state)
+                self.memory_log.store_decision(
+                    ticker=company_name,
+                    trade_date=trade_date,
+                    final_trade_decision=final_state["final_trade_decision"],
+                )
+                return final_state, self.process_signal(final_state["final_trade_decision"])
+
+            hybrid_workflow = self.hybrid_graph_setup.setup_graph(
+                quant_result.routing_tier
+            )
+            active_graph = hybrid_workflow.compile()
+            logger.info(
+                "Hybrid pipeline: score=%.1f tier=%s for %s",
+                init_agent_state["candidate_score"],
+                quant_result.routing_tier.value,
+                company_name,
+            )
+
         if self.debug:
             trace = []
             last_printed = None
-            for chunk in self.graph.stream(init_agent_state, **args):
+            for chunk in active_graph.stream(init_agent_state, **args):
                 if chunk["messages"]:
                     msg = chunk["messages"][-1]
                     # Nodes after the trader don't append to messages, so the
@@ -414,7 +508,7 @@ class TradingAgentsGraph:
             for chunk in trace:
                 final_state.update(chunk)
         else:
-            final_state = self.graph.invoke(init_agent_state, **args)
+            final_state = active_graph.invoke(init_agent_state, **args)
 
         # Store current state for reflection.
         self.curr_state = final_state
@@ -438,35 +532,56 @@ class TradingAgentsGraph:
         return final_state, self.process_signal(final_state["final_trade_decision"])
 
     def _log_state(self, trade_date, final_state):
-        """Log the final state to a JSON file."""
+        """Log the final state to a JSON file.
+
+        Uses ``.get`` defaults so hybrid reject / light paths that omit classic
+        trader or debate fields do not crash the run.
+        """
+        empty_invest = {
+            "bull_history": "",
+            "bear_history": "",
+            "history": "",
+            "current_response": "",
+            "judge_decision": "",
+        }
+        empty_risk = {
+            "aggressive_history": "",
+            "conservative_history": "",
+            "neutral_history": "",
+            "history": "",
+            "judge_decision": "",
+        }
+        invest = final_state.get("investment_debate_state") or empty_invest
+        risk = final_state.get("risk_debate_state") or empty_risk
+
         self.log_states_dict[str(trade_date)] = {
-            "company_of_interest": final_state["company_of_interest"],
-            "trade_date": final_state["trade_date"],
-            "market_report": final_state["market_report"],
-            "sentiment_report": final_state["sentiment_report"],
-            "news_report": final_state["news_report"],
-            "fundamentals_report": final_state["fundamentals_report"],
+            "company_of_interest": final_state.get("company_of_interest", ""),
+            "trade_date": final_state.get("trade_date", str(trade_date)),
+            "market_report": final_state.get("market_report", ""),
+            "sentiment_report": final_state.get("sentiment_report", ""),
+            "news_report": final_state.get("news_report", ""),
+            "fundamentals_report": final_state.get("fundamentals_report", ""),
             "investment_debate_state": {
-                "bull_history": final_state["investment_debate_state"]["bull_history"],
-                "bear_history": final_state["investment_debate_state"]["bear_history"],
-                "history": final_state["investment_debate_state"]["history"],
-                "current_response": final_state["investment_debate_state"][
-                    "current_response"
-                ],
-                "judge_decision": final_state["investment_debate_state"][
-                    "judge_decision"
-                ],
+                "bull_history": invest.get("bull_history", ""),
+                "bear_history": invest.get("bear_history", ""),
+                "history": invest.get("history", ""),
+                "current_response": invest.get("current_response", ""),
+                "judge_decision": invest.get("judge_decision", ""),
             },
-            "trader_investment_decision": final_state["trader_investment_plan"],
+            "trader_investment_decision": final_state.get("trader_investment_plan", ""),
             "risk_debate_state": {
-                "aggressive_history": final_state["risk_debate_state"]["aggressive_history"],
-                "conservative_history": final_state["risk_debate_state"]["conservative_history"],
-                "neutral_history": final_state["risk_debate_state"]["neutral_history"],
-                "history": final_state["risk_debate_state"]["history"],
-                "judge_decision": final_state["risk_debate_state"]["judge_decision"],
+                "aggressive_history": risk.get("aggressive_history", ""),
+                "conservative_history": risk.get("conservative_history", ""),
+                "neutral_history": risk.get("neutral_history", ""),
+                "history": risk.get("history", ""),
+                "judge_decision": risk.get("judge_decision", ""),
             },
-            "investment_plan": final_state["investment_plan"],
-            "final_trade_decision": final_state["final_trade_decision"],
+            "investment_plan": final_state.get("investment_plan", ""),
+            "final_trade_decision": final_state.get("final_trade_decision", ""),
+            # Hybrid extras (optional)
+            "routing_tier": final_state.get("routing_tier", ""),
+            "candidate_score": final_state.get("candidate_score"),
+            "quant_rejection_reason": final_state.get("quant_rejection_reason", ""),
         }
 
         # Save to file. Reject ticker values that would escape the

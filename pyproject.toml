@@ -31,6 +31,8 @@ dependencies = [
     "tqdm>=4.67.1",
     "typing-extensions>=4.14.0",
     "yfinance>=1.4.1",
+    "pyyaml>=6.0",
+    "websocket-client>=1.8.0",
 ]
 
 [project.optional-dependencies]
@@ -47,12 +49,14 @@ bedrock = [
 
 [project.scripts]
 tradingagents = "cli.main:app"
+tradingagents-bot = "tradingagents.live.bot:main"
 
 [tool.setuptools.packages.find]
 include = ["tradingagents*", "cli*"]
 
 [tool.setuptools.package-data]
 cli = ["static/*"]
+tradingagents = ["quant/config/*.yaml", "quant/config/assets/*.yaml", "quant/config/versions/.gitkeep"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

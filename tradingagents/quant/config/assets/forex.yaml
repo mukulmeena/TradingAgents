@@ -1,0 +1,22 @@
+asset_class: forex
+indicators:
+  ema_fast: 10
+  ema_mid: 20
+  ema_slow: 50
+  adx_trend_threshold: 20
+  volume_spike_multiplier: 1.2
+scoring:
+  reject_below: 65
+  full_team_at: 78
+risk:
+  min_risk_reward: 1.5
+  atr_stop_multiplier: 1.2
+strategies:
+  trend_pullback:
+    enabled: true
+  breakout:
+    enabled: true
+  volatility_expansion:
+    enabled: false
+  range_mean_reversion:
+    enabled: true

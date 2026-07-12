@@ -1,0 +1,168 @@
+"""Quant pipeline orchestrator — deterministic pass before any LLM call."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from tradingagents.quant.data import load_mtf_ohlcv
+from tradingagents.quant.entry_refinement import refine_entry_5m
+from tradingagents.quant.features.engine import FeatureEngine
+from tradingagents.quant.market_context.alignment import compute_alignment_score
+from tradingagents.quant.market_context.pipeline import MarketContextPipeline
+from tradingagents.quant.parameters.manager import ParameterManager
+from tradingagents.quant.scoring.engine import CandidateQualityScorer
+from tradingagents.quant.scoring.router import CandidateRouter
+from tradingagents.quant.strategies.engine import StrategyEngine
+from tradingagents.quant.types import (
+    QuantPipelineResult,
+    RoutingTier,
+    Timeframe,
+    TradeCandidate,
+)
+
+
+class QuantPipeline:
+    """Market Data(5m) → Aggregate → Context → Features → Strategies → Score → Route."""
+
+    def __init__(
+        self,
+        parameter_manager: ParameterManager | None = None,
+        feature_engine: FeatureEngine | None = None,
+        market_context_pipeline: MarketContextPipeline | None = None,
+        strategy_engine: StrategyEngine | None = None,
+        scorer: CandidateQualityScorer | None = None,
+        router: CandidateRouter | None = None,
+    ):
+        self.params = parameter_manager or ParameterManager()
+        self.features = feature_engine or FeatureEngine()
+        self.context_pipeline = market_context_pipeline or MarketContextPipeline(
+            feature_engine=self.features
+        )
+        self.strategies = strategy_engine or StrategyEngine()
+        self.scorer = scorer or CandidateQualityScorer()
+        self.router = router or CandidateRouter()
+
+    def run(
+        self,
+        symbol: str,
+        trade_date: str,
+        asset_class: str = "stocks",
+        *,
+        refine_entry: bool = True,
+    ) -> QuantPipelineResult:
+        params = self.params.load(asset_class)
+        frames = load_mtf_ohlcv(symbol, trade_date)
+        features_by_tf = self.features.compute_mtf(frames, params)
+
+        context = self.context_pipeline.build(
+            symbol, frames, features_by_tf, params
+        )
+
+        features_15m = features_by_tf.get(Timeframe.M15)
+        if features_15m is None or not features_15m.values:
+            return QuantPipelineResult(
+                asset=symbol,
+                trade_date=trade_date,
+                asset_class=asset_class,
+                market_context=context,
+                features_by_tf={k.value: v for k, v in features_by_tf.items()},
+                routing_tier=RoutingTier.REJECT,
+                rejection_reason="No 15m features available (insufficient 5m history)",
+            )
+
+        raw_candidates = self.strategies.generate(features_15m, context, params)
+        scored: list[TradeCandidate] = []
+        for cand in raw_candidates:
+            # Preliminary alignment without 5m confirmation
+            align = compute_alignment_score(context, cand, features_15m, params)
+            cand.alignment_score = align
+            cand.candidate_score = self.scorer.score(cand, params, alignment_score=align)
+            scored.append(cand)
+
+        if not scored:
+            return QuantPipelineResult(
+                asset=symbol,
+                trade_date=trade_date,
+                asset_class=asset_class,
+                market_context=context,
+                features_by_tf={k.value: v for k, v in features_by_tf.items()},
+                candidates=[],
+                routing_tier=RoutingTier.REJECT,
+                rejection_reason="No strategy produced a candidate setup",
+                alignment_score=compute_alignment_score(context, None, features_15m, params),
+            )
+
+        scored.sort(key=lambda c: c.candidate_score, reverse=True)
+        best = scored[0]
+
+        if refine_entry and Timeframe.M5 in frames:
+            best, confirmed, _ = refine_entry_5m(best, frames[Timeframe.M5], params, self.features)
+            align = compute_alignment_score(
+                context, best, features_15m, params, entry_5m_confirmed=confirmed
+            )
+            best.alignment_score = align
+            best.candidate_score = self.scorer.score(best, params, alignment_score=align)
+
+        tier = self.router.route(best.candidate_score, params)
+        rejection = ""
+        if tier == RoutingTier.REJECT:
+            rejection = (
+                f"Best candidate score {best.candidate_score:.1f} below "
+                f"reject threshold {params.get('scoring', {}).get('reject_below', 65)}"
+            )
+
+        return QuantPipelineResult(
+            asset=symbol,
+            trade_date=trade_date,
+            asset_class=asset_class,
+            market_context=context,
+            features_by_tf={k.value: v for k, v in features_by_tf.items()},
+            candidates=scored,
+            selected_candidate=best if tier != RoutingTier.REJECT else best,
+            routing_tier=tier,
+            rejection_reason=rejection,
+            alignment_score=best.alignment_score,
+        )
+
+
+def default_quant_config_dir() -> str:
+    return str(Path(__file__).resolve().parent / "config")
+
+
+def build_agent_context_payload(
+    result: QuantPipelineResult,
+    *,
+    sentiment_cache: dict[str, Any] | None = None,
+    alt_data_cache: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Structured summary for LLM agents — never includes raw OHLCV."""
+    cand = result.selected_candidate
+    ctx = result.market_context
+    payload: dict[str, Any] = {
+        "asset": result.asset,
+        "trade_date": result.trade_date,
+        "asset_class": result.asset_class,
+        "routing_tier": result.routing_tier.value,
+        "alignment_score": result.alignment_score,
+        "market_context": ctx.model_dump() if ctx else None,
+        "selected_candidate": cand.model_dump() if cand else None,
+        "feature_summary_15m": (
+            result.features_by_tf.get("15m").values
+            if "15m" in result.features_by_tf
+            else {}
+        ),
+        "candidate_scores": [
+            {
+                "strategy": c.strategy_name,
+                "score": c.candidate_score,
+                "direction": c.direction.value,
+            }
+            for c in result.candidates
+        ],
+    }
+    if sentiment_cache:
+        payload["sentiment_cache"] = sentiment_cache
+    if alt_data_cache:
+        payload["alt_data_cache"] = alt_data_cache
+    return payload

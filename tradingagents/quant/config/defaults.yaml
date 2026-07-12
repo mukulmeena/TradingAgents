@@ -1,0 +1,80 @@
+# Global defaults for the hybrid quant pipeline.
+# Asset-class YAML files override these keys. Strategies must read thresholds
+# from ParameterManager — never hardcode them.
+
+timeframes:
+  base: "5m"          # only timeframe fetched from the vendor
+  derived: ["15m", "1h", "4h", "1d"]
+  execution: "15m"
+  entry_refinement: "5m"
+  context: ["1d", "4h", "1h"]
+
+indicators:
+  ema_fast: 9
+  ema_mid: 21
+  ema_slow: 50
+  ema_trend: 200
+  adx_period: 14
+  adx_trend_threshold: 25
+  adx_strong_threshold: 40
+  atr_period: 14
+  atr_high_percentile: 80
+  atr_low_percentile: 20
+  volume_ma_period: 20
+  volume_spike_multiplier: 1.5
+  swing_lookback: 5
+  support_resistance_lookback: 50
+  bollinger_period: 20
+  bollinger_std: 2.0
+  keltner_period: 20
+  keltner_atr_mult: 1.5
+
+regime:
+  adx_trend_min: 25
+  atr_high_percentile: 80
+  atr_low_percentile: 20
+  ema_alignment_required: true
+
+scoring:
+  reject_below: 65
+  full_team_at: 80
+  weights:
+    trend_quality: 0.12
+    ema_alignment: 0.12
+    adx_strength: 0.10
+    volume_confirmation: 0.10
+    volatility_quality: 0.10
+    setup_quality: 0.14
+    market_structure: 0.10
+    sr_alignment: 0.07
+    timeframe_alignment: 0.15
+
+alignment_weights:
+  daily_bias: 20
+  regime_4h: 25
+  trend_1h: 20
+  strategy_15m: 25
+  entry_5m: 10
+
+risk:
+  min_risk_reward: 1.5
+  atr_stop_multiplier: 1.5
+  atr_target_multiplier: 3.0
+
+strategies:
+  trend_pullback:
+    enabled: true
+    pullback_ema: 21
+    max_pullback_atr: 2.0
+  breakout:
+    enabled: true
+    lookback: 20
+    volume_confirm: true
+  volatility_expansion:
+    enabled: true
+    bb_squeeze_percentile: 20
+    expansion_atr_mult: 1.2
+  range_mean_reversion:
+    enabled: true
+    max_adx: 20
+    touch_tolerance_atr: 0.3
