@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "notes": "Frozen Phase-2 seed rules for isolated backtests. Do not use live playbook.",
+  "rules": [
+    {
+      "rule_id": "R-001",
+      "scope": {
+        "symbol": "*",
+        "strategy": ["breakout", "volatility_expansion"],
+        "regime": "range__vol_low"
+      },
+      "condition": { "feature": "volume_ratio", "op": "<", "value": 0.3 },
+      "action": "VETO",
+      "evidence": { "n": 0, "note": "seed — low volume breakouts/expansions in quiet range" },
+      "status": "probation",
+      "created": "2026-07-15"
+    },
+    {
+      "rule_id": "R-002",
+      "scope": {
+        "symbol": "*",
+        "strategy": "trend_pullback",
+        "regime": "range__*"
+      },
+      "condition": { "feature": "adx", "op": "<", "value": 18 },
+      "action": "VETO",
+      "evidence": { "n": 0, "note": "seed — trend pullback needs ADX; chop kills it" },
+      "status": "probation",
+      "created": "2026-07-15"
+    },
+    {
+      "rule_id": "R-003",
+      "scope": {
+        "symbol": "*",
+        "strategy": "range_mean_reversion",
+        "regime": "trend_up__vol_high"
+      },
+      "condition": { "feature": "adx", "op": ">", "value": 35 },
+      "action": "VETO",
+      "evidence": { "n": 0, "note": "seed — mean-reversion vs strong high-vol trend" },
+      "status": "probation",
+      "created": "2026-07-15"
+    },
+    {
+      "rule_id": "R-004",
+      "scope": {
+        "symbol": "*",
+        "strategy": "*",
+        "regime": "*"
+      },
+      "condition": { "feature": "volume_ratio", "op": "<", "value": 0.15 },
+      "action": "SIZE_DOWN_50",
+      "evidence": { "n": 0, "note": "seed — ultra-thin volume → half size when active" },
+      "status": "probation",
+      "created": "2026-07-15"
+    },
+    {
+      "rule_id": "R-005",
+      "scope": {
+        "symbol": "PAXG-USDT",
+        "strategy": "volatility_expansion",
+        "side": "SHORT",
+        "regime": "trend_up__*"
+      },
+      "condition": { "feature": "minus_di", "op": "<", "value": 20 },
+      "action": "VETO",
+      "evidence": { "n": 0, "note": "seed — short expansion against uptrend with weak -DI" },
+      "status": "probation",
+      "created": "2026-07-15"
+    }
+  ]
+}
