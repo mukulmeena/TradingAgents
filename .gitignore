@@ -224,3 +224,9 @@ __marimo__/
 .env.enterprise
 reports/
 journals/
+# Episodic trade ledger (Parquet) under tradingagents/live/ledger/
+**/live/ledger/
+# Sandbox backtest runs (never touch live)
+**/live/backtest/
+# Trained meta-model artifacts
+**/live/models/
