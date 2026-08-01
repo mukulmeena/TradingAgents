@@ -1,0 +1,4 @@
+# Tuned from bt-12m-alts-v2: 60–65 band was −3.3R; 65+ works.
+# Keep class gate; reject scores below 65 for BNB only.
+scoring:
+  reject_below: 65

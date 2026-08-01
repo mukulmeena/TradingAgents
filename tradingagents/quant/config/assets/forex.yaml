@@ -6,7 +6,7 @@ indicators:
   adx_trend_threshold: 20
   volume_spike_multiplier: 1.2
 scoring:
-  reject_below: 65
+  reject_below: 63  # tuned 2026-07-18: 63-65 shadow band exp +0.15R ≈ executed
   full_team_at: 78
 risk:
   min_risk_reward: 1.5

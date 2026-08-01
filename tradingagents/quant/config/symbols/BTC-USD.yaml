@@ -1,0 +1,5 @@
+# Phase 5 tuning (bt-p5-3m-lighter shadow audit 2026-07-18):
+# BTC score-gate vetoes averaged +0.26R over 37 shadow trades; every bucket
+# down to <55 was positive. Loosen the gate for BTC only.
+scoring:
+  reject_below: 55

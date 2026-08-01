@@ -104,13 +104,37 @@ class QuantPipeline:
             best.alignment_score = align
             best.candidate_score = self.scorer.score(best, params, alignment_score=align)
 
-        tier = self.router.route(best.candidate_score, params)
+        tier = self.router.route(
+            best.candidate_score, params, strategy=best.strategy_name
+        )
         rejection = ""
         if tier == RoutingTier.REJECT:
-            rejection = (
-                f"Best candidate score {best.candidate_score:.1f} below "
-                f"reject threshold {params.get('scoring', {}).get('reject_below', 65)}"
+            scoring = params.get("scoring", {}) or {}
+            strat_cfg = (
+                (params.get("strategies") or {}).get(best.strategy_name, {}) or {}
             )
+            floor = (
+                strat_cfg["reject_below"]
+                if "reject_below" in strat_cfg
+                else scoring.get("reject_below", 65)
+            )
+            ceiling = (
+                strat_cfg["reject_above"]
+                if "reject_above" in strat_cfg
+                else scoring.get("reject_above", 0)
+            )
+            ceiling = float(ceiling or 0)
+            score = float(best.candidate_score)
+            if ceiling > 0 and score >= ceiling:
+                rejection = (
+                    f"Best candidate score {score:.1f} at/above "
+                    f"reject_above {ceiling:g}"
+                )
+            else:
+                rejection = (
+                    f"Best candidate score {score:.1f} below "
+                    f"reject threshold {float(floor):g}"
+                )
 
         return QuantPipelineResult(
             asset=symbol,

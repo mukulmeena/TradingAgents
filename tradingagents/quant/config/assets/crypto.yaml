@@ -15,19 +15,28 @@ indicators:
   atr_high_percentile: 75
 
 scoring:
-  reject_below: 65
+  reject_below: 55  # Frequency v1: reclaim mid-score fills in good regimes
   full_team_at: 80
 
 risk:
   min_risk_reward: 1.8
   atr_stop_multiplier: 1.8
+  # Was missing → inherited 3.0 → geom RR 3.0/1.8≈1.67 < min 1.8 → ATR
+  # strategies (breakout/TP/VE) always failed RR check. 3.6 → geom RR=2.0.
+  atr_target_multiplier: 3.6
 
+# Combined book bt-12m-book-p1-ve-band: huge USD lift but FAIL DD
+# (worst day 5.26% > 2%, max eq DD 10.5% > 8%). VE flooded slots
+# (1636/1716 trades) and starved BO/MR. Revert VE off; band keys kept
+# for a future sized/heat-capped retest. Solo VE band58 still PASS.
 strategies:
   trend_pullback:
-    enabled: true
+    enabled: false
   breakout:
     enabled: true
   volatility_expansion:
-    enabled: true
+    enabled: false
+    reject_below: 58
+    reject_above: 70
   range_mean_reversion:
     enabled: true

@@ -1,0 +1,5 @@
+# Phase 5 tuning (bt-p5-3m-lighter shadow audit 2026-07-18):
+# ETH score-gate vetoes averaged +0.29R over 18 shadow trades; 55-61 buckets
+# strongly positive. Loosen the gate for ETH only.
+scoring:
+  reject_below: 58

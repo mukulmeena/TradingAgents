@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -17,7 +18,38 @@ from typing import Any
 
 import yaml
 
+logger = logging.getLogger(__name__)
+
 _STATUS = ("candidate", "approved", "rejected", "rolled_back")
+
+
+def _warn_if_atr_rr_impossible(params: dict[str, Any], *, label: str) -> None:
+    """Log when ATR stop/target geometry can never satisfy min_risk_reward.
+
+    Crypto historically shipped atr_stop=1.8 + atr_target=3.0 with min_rr=1.8
+    (geom RR≈1.67) which silently killed every ATR-based strategy.
+    """
+    risk = params.get("risk") or {}
+    try:
+        stop = float(risk.get("atr_stop_multiplier", 0) or 0)
+        target = float(risk.get("atr_target_multiplier", 0) or 0)
+        min_rr = float(risk.get("min_risk_reward", 0) or 0)
+    except (TypeError, ValueError):
+        return
+    if stop <= 0 or target <= 0 or min_rr <= 0:
+        return
+    geom = target / stop
+    if geom + 1e-9 < min_rr:
+        logger.error(
+            "ATR RR geometry impossible for %s: "
+            "atr_target/atr_stop=%.4f < min_risk_reward=%.4f "
+            "(target=%.3f stop=%.3f) — ATR strategies will never pass RR",
+            label,
+            geom,
+            min_rr,
+            target,
+            stop,
+        )
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -57,6 +89,7 @@ class ParameterManager:
         self.config_dir = root
         self.defaults_path = self.config_dir / "defaults.yaml"
         self.assets_dir = self.config_dir / "assets"
+        self.symbols_dir = self.config_dir / "symbols"
         self.versions_dir = self.config_dir / "versions"
         self.versions_dir.mkdir(parents=True, exist_ok=True)
         self._cache: dict[str, dict[str, Any]] = {}
@@ -70,11 +103,24 @@ class ParameterManager:
             raise ValueError(f"Expected mapping in {path}")
         return data
 
-    def load(self, asset_class: str = "stocks", strategy: str | None = None) -> dict[str, Any]:
-        """Merge defaults + asset-class overrides (+ optional strategy slice).
+    def _symbol_override_path(self, symbol: str) -> Path:
+        # Symbols may contain '/' (EUR/USDT) — normalize to hyphen filenames.
+        safe = symbol.strip().upper().replace("/", "-")
+        return self.symbols_dir / f"{safe}.yaml"
+
+    def load(
+        self,
+        asset_class: str = "stocks",
+        strategy: str | None = None,
+        symbol: str | None = None,
+    ) -> dict[str, Any]:
+        """Merge defaults + asset-class overrides (+ optional per-symbol and
+        strategy slices).
 
         If an approved version exists for the asset class, that set is used as
-        the live parameter source instead of the raw YAML merge.
+        the live parameter source instead of the raw YAML merge. Per-symbol
+        overrides (``config/symbols/<SYMBOL>.yaml``) are always applied last —
+        they tune e.g. ``scoring.reject_below`` for one market.
         """
         approved = self.get_approved_set(asset_class)
         if approved is not None:
@@ -86,6 +132,19 @@ class ParameterManager:
                 asset = self._load_yaml(self.assets_dir / f"{asset_class}.yaml")
                 self._cache[cache_key] = _deep_merge(defaults, asset)
             params = copy.deepcopy(self._cache[cache_key])
+
+        if symbol:
+            cache_key = f"symbol::{symbol.strip().upper()}"
+            if cache_key not in self._cache:
+                self._cache[cache_key] = self._load_yaml(
+                    self._symbol_override_path(symbol)
+                )
+            override = self._cache[cache_key]
+            if override:
+                params = _deep_merge(params, override)
+
+        label = f"{asset_class}:{symbol}" if symbol else asset_class
+        _warn_if_atr_rr_impossible(params, label=label)
 
         if strategy is None:
             return params

@@ -50,15 +50,21 @@ def _to_naive_utc(series: pd.Series) -> pd.Series:
     return parsed.dt.tz_localize(None)
 
 
-def _drop_incomplete_bar(df: pd.DataFrame, rule_minutes: int) -> pd.DataFrame:
-    """Keep only fully closed bars relative to the last 5m timestamp."""
+def _drop_incomplete_bar(
+    df: pd.DataFrame,
+    rule_minutes: int,
+    *,
+    last_5m_ts: pd.Timestamp,
+) -> pd.DataFrame:
+    """Keep only fully closed HTF bars relative to the last closed 5m open time.
+
+    A HTF bar starting at ``Date`` is closed when ``Date + rule_minutes`` is at
+    or before the end of the last 5m candle (``last_5m_ts + 5m``).
+    """
     if df.empty:
         return df
-    last_ts = df["Date"].iloc[-1]
-    # A bar is closed when its end time is <= last 5m close + 5m.
-    # After resample, Date is the bar start; require enough elapsed 5m coverage.
-    bar_end = last_ts + pd.Timedelta(minutes=5)
-    closed_mask = df["Date"] + pd.Timedelta(minutes=rule_minutes) <= bar_end
+    last_5m_end = pd.Timestamp(last_5m_ts) + pd.Timedelta(minutes=5)
+    closed_mask = df["Date"] + pd.Timedelta(minutes=rule_minutes) <= last_5m_end
     return df.loc[closed_mask].copy()
 
 
@@ -84,6 +90,7 @@ def aggregate_ohlcv(base_5m: pd.DataFrame, timeframe: Timeframe) -> pd.DataFrame
     df = base_5m.copy()
     df["Date"] = _to_naive_utc(df["Date"])
     df = df.dropna(subset=["Date"]).sort_values("Date")
+    last_5m_ts = df["Date"].iloc[-1]
     df = df.set_index("Date")
 
     rule = _RESAMPLE_RULE[timeframe]
@@ -101,7 +108,9 @@ def aggregate_ohlcv(base_5m: pd.DataFrame, timeframe: Timeframe) -> pd.DataFrame
         .dropna(subset=["Open", "Close"])
     )
     out = agg.reset_index()
-    out = _drop_incomplete_bar(out, TF_MINUTES[timeframe])
+    out = _drop_incomplete_bar(
+        out, TF_MINUTES[timeframe], last_5m_ts=last_5m_ts
+    )
     return out.reset_index(drop=True)
 
 

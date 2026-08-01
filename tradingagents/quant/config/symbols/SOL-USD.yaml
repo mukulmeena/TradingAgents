@@ -1,0 +1,7 @@
+# Expectancy Lift v1c: SOL breakout is the bleed (first9 PF 1.02 / exp +0.01R).
+# Keep SOL MR (first9 PF 2.45 / exp +0.35R).
+scoring:
+  reject_below: 55
+strategies:
+  breakout:
+    enabled: false

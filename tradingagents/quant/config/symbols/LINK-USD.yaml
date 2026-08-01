@@ -1,0 +1,3 @@
+# Expectancy Lift v1d: MR-only frequency sleeve (breakout disabled globally).
+scoring:
+  reject_below: 55
