@@ -10,10 +10,30 @@ from datetime import date
 from typing import Any
 
 from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.ledger.breakers import CircuitBreakers
+from tradingagents.ledger.gates import MemoryGateEngine
+from tradingagents.ledger.index import LedgerIndex
+from tradingagents.ledger.playbook import Playbook
+from tradingagents.ledger.shadow import ShadowTracker
+from tradingagents.ledger.writer import TradeLedger
+from tradingagents.exchange.base import fee_model_for_profile
 from tradingagents.live.config import (
     DEFAULT_POLL_SECONDS,
     DEFAULT_POSITION_SIZE,
+    EQUITY_USD,
+    BASE_RISK_PCT,
+    EXCHANGE_PROFILE,
+    EXECUTION_MODE,
+    LEDGER_DIR,
+    LEVERAGE_ENABLED,
     LIVE_UNIVERSE,
+    MAX_CONCURRENT_POSITIONS,
+    MAX_HOLD_BARS_5M,
+    MAX_LEVERAGE,
+    MAX_PORTFOLIO_HEAT_PCT,
+    PLAYBOOK_PATH,
+    PWIN_ENFORCE,
+    PWIN_THRESHOLD,
     expand_live_universe,
 )
 from tradingagents.live.runtime.asset_state import AssetRuntime
@@ -70,8 +90,10 @@ class TradingEngine:
         config: dict[str, Any] | None = None,
         asset_class: str | None = None,
         poll_seconds: float = DEFAULT_POLL_SECONDS,
-        enable_llm: bool = True,
+        enable_llm: bool = False,
         debug: bool = False,
+        execution_mode: str = EXECUTION_MODE,
+        exchange_profile: str = EXCHANGE_PROFILE,
     ):
         """
         Parameters
@@ -116,7 +138,83 @@ class TradingEngine:
             self.assets, self.bus, poll_seconds=poll_seconds
         )
         self.context_service = MarketContextService(self.assets, self.params)
-        self.position_service = PositionManagementService(self.assets, params=self.params)
+
+        self.ledger = TradeLedger(LEDGER_DIR)
+        self.ledger_index = LedgerIndex(LEDGER_DIR)
+        n_loaded = self.ledger_index.load()
+        self.playbook = Playbook.load(PLAYBOOK_PATH)
+        self.breakers = CircuitBreakers()
+        self.memory_gate = MemoryGateEngine(
+            index=self.ledger_index,
+            playbook=self.playbook,
+            breakers=self.breakers,
+        )
+        console(
+            f"LedgerIndex loaded {n_loaded} rows | "
+            f"Playbook: {self.playbook.n_active} active / "
+            f"{self.playbook.n_probation} probation"
+        )
+
+        meta_model = None
+        try:
+            from tradingagents.ml.model import MetaModel, resolve_model_dir
+
+            if resolve_model_dir("latest") is not None:
+                meta_model = MetaModel.load("latest")
+                mode = "ENFORCE" if PWIN_ENFORCE else "log-only"
+                console(
+                    f"MetaModel loaded ({mode}) threshold={PWIN_THRESHOLD:.2f} "
+                    f"from {meta_model.path}"
+                )
+        except Exception:  # noqa: BLE001 — fail open: no model is fine
+            logger.exception("MetaModel load failed — continuing without p_win")
+
+        self.shadow_tracker = ShadowTracker(
+            self.ledger,
+            max_hold_bars=MAX_HOLD_BARS_5M,
+            ledger_index=self.ledger_index,
+            breakers=self.breakers,
+        )
+
+        self.execution_mode = str(execution_mode or "paper").strip().lower()
+        # Paper fills always carry venue friction; testnet mode uses its profile
+        profile = (
+            "binance-testnet"
+            if self.execution_mode == "binance-testnet"
+            else exchange_profile
+        )
+        self.fee_model = fee_model_for_profile(profile)
+        console(
+            f"Costs: {self.fee_model.name} taker={self.fee_model.taker_bps}bps "
+            f"slippage={self.fee_model.slippage_bps}bps | execution={self.execution_mode}"
+        )
+
+        self.execution_service = None
+        if self.execution_mode == "binance-testnet":
+            from tradingagents.exchange.binance_testnet import BinanceTestnetAdapter
+            from tradingagents.live.runtime.execution_service import ExecutionService
+
+            adapter = BinanceTestnetAdapter(fee_model=self.fee_model)
+            if not adapter.configured:
+                console(
+                    "WARNING: BINANCE_TESTNET_API_KEY/SECRET missing — "
+                    "orders will be logged as failed"
+                )
+            self.execution_service = ExecutionService(adapter)
+        elif self.execution_mode == "lighter":
+            raise NotImplementedError(
+                "Lighter execution is scaffolded but not wired for live orders yet "
+                "(see tradingagents/exchange/lighter.py)."
+            )
+
+        self.position_service = PositionManagementService(
+            self.assets,
+            params=self.params,
+            ledger=self.ledger,
+            ledger_index=self.ledger_index,
+            breakers=self.breakers,
+            fee_model=self.fee_model,
+        )
 
         llm_invoker = None
         if enable_llm:
@@ -130,7 +228,32 @@ class TradingEngine:
                 self.config.get("live_position_size", DEFAULT_POSITION_SIZE)
             ),
             graph_config=self.config,
+            ledger=self.ledger,
+            shadow_tracker=self.shadow_tracker,
+            memory_gate=self.memory_gate,
+            ledger_index=self.ledger_index,
+            equity_usd=float(self.config.get("equity_usd", EQUITY_USD)),
+            base_risk_pct=float(self.config.get("base_risk_pct", BASE_RISK_PCT)),
+            leverage_enabled=bool(
+                self.config.get("leverage_enabled", LEVERAGE_ENABLED)
+            ),
+            max_leverage=float(self.config.get("max_leverage", MAX_LEVERAGE)),
+            meta_model=meta_model,
+            pwin_threshold=PWIN_THRESHOLD,
+            pwin_enforce=PWIN_ENFORCE,
+            fee_model=self.fee_model,
+            max_concurrent_positions=int(
+                self.config.get("max_concurrent_positions", MAX_CONCURRENT_POSITIONS)
+            ),
+            max_portfolio_heat_pct=float(
+                self.config.get("max_portfolio_heat_pct", MAX_PORTFOLIO_HEAT_PCT)
+            ),
         )
+        # Wire after signal_service exists so closes compound available equity
+        self.position_service.equity_account = self.signal_service
+        if self.execution_service is not None:
+            self.signal_service.execution = self.execution_service
+            self.position_service.execution = self.execution_service
         self.scheduler = BackgroundScheduler(self.assets)
         self._stop = threading.Event()
         self._wired = False
@@ -160,6 +283,11 @@ class TradingEngine:
         )
         self.bus.subscribe(
             EventType.CANDLE_CLOSE,
+            self.shadow_tracker.on_candle_close,
+            timeframes={Timeframe.M5},
+        )
+        self.bus.subscribe(
+            EventType.CANDLE_CLOSE,
             self.signal_service.on_candle_close,
             timeframes={Timeframe.M15},
         )
@@ -182,6 +310,8 @@ class TradingEngine:
             if runtime.bars_5m is not None:
                 self.context_service.refresh(runtime)
 
+        if self.execution_service is not None:
+            self.execution_service.start()
         self.scheduler.start()
         console("Listening for Binance 5m candle closes (Ctrl+C to stop)")
 
@@ -189,6 +319,11 @@ class TradingEngine:
         self._stop.set()
         self.market_data.stop()
         self.scheduler.stop()
+        if self.execution_service is not None:
+            with contextlib.suppress(Exception):
+                self.execution_service.stop()
+        with contextlib.suppress(Exception):
+            self.ledger.shutdown(timeout=3.0)
         with contextlib.suppress(Exception):
             from tradingagents.live.runtime.persistence import (
                 write_continuous_status_snapshot,

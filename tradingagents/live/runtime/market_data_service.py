@@ -223,9 +223,10 @@ class MarketDataService:
                 prev_ts = runtime.last_candle_times.get(tf.value)
                 if not _bar_just_closed(prev_ts, new_ts):
                     continue
-                if prev_ts is not None and not _derived_closed_on_5m(candle_ts, tf):
-                    runtime.last_candle_times[tf.value] = new_ts or ""
-                    continue
+                # Aggregation already drops incomplete HTF bars. When the last
+                # closed HTF timestamp advances, emit — do not require the
+                # 5m-boundary helper (that check previously swallowed late
+                # detections caused by incomplete-bar bugs).
                 runtime.last_candle_times[tf.value] = new_ts or ""
                 close_tf = float(agg["Close"].iloc[-1]) if not agg.empty else close_price
                 ev = CandleCloseEvent(

@@ -28,6 +28,8 @@ class OpenPosition:
     bars_held_5m: int = 0
     trailing_stop: float | None = None
     partial_taken: bool = False
+    mae_r: float = 0.0
+    mfe_r: float = 0.0
     extras: dict[str, Any] = field(default_factory=dict)
 
 

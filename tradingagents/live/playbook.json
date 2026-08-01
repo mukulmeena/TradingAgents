@@ -1,0 +1,330 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "rule_id": "R-001",
+      "scope": {
+        "symbol": "*",
+        "strategy": [
+          "breakout",
+          "volatility_expansion"
+        ],
+        "regime": "range__vol_low"
+      },
+      "condition": {
+        "feature": "volume_ratio",
+        "op": "<",
+        "value": 0.3
+      },
+      "action": "VETO",
+      "evidence": {
+        "n": 0,
+        "note": "seed \u2014 low volume breakouts/expansions in quiet range"
+      },
+      "status": "probation",
+      "created": "2026-07-15",
+      "last_confirmed": ""
+    },
+    {
+      "rule_id": "R-002",
+      "scope": {
+        "symbol": "*",
+        "strategy": "trend_pullback",
+        "regime": "range__*"
+      },
+      "condition": {
+        "feature": "adx",
+        "op": "<",
+        "value": 18
+      },
+      "action": "VETO",
+      "evidence": {
+        "n": 0,
+        "note": "seed \u2014 trend pullback needs ADX; chop kills it"
+      },
+      "status": "probation",
+      "created": "2026-07-15",
+      "last_confirmed": ""
+    },
+    {
+      "rule_id": "R-003",
+      "scope": {
+        "symbol": "*",
+        "strategy": "range_mean_reversion",
+        "regime": "trend_up__vol_high"
+      },
+      "condition": {
+        "feature": "adx",
+        "op": ">",
+        "value": 35
+      },
+      "action": "VETO",
+      "evidence": {
+        "n": 0,
+        "note": "seed \u2014 mean-reversion vs strong high-vol trend"
+      },
+      "status": "probation",
+      "created": "2026-07-15",
+      "last_confirmed": ""
+    },
+    {
+      "rule_id": "R-004",
+      "scope": {
+        "symbol": "*",
+        "strategy": "*",
+        "regime": "*"
+      },
+      "condition": {
+        "feature": "volume_ratio",
+        "op": "<",
+        "value": 0.15
+      },
+      "action": "SIZE_DOWN_50",
+      "evidence": {
+        "n": 0,
+        "note": "seed \u2014 ultra-thin volume \u2192 half size when active"
+      },
+      "status": "probation",
+      "created": "2026-07-15",
+      "last_confirmed": ""
+    },
+    {
+      "rule_id": "R-005",
+      "scope": {
+        "symbol": "PAXG-USDT",
+        "strategy": "volatility_expansion",
+        "side": "SHORT",
+        "regime": "trend_up__*"
+      },
+      "condition": {
+        "feature": "minus_di",
+        "op": "<",
+        "value": 20
+      },
+      "action": "VETO",
+      "evidence": {
+        "n": 0,
+        "note": "seed \u2014 short expansion against uptrend with weak -DI"
+      },
+      "status": "probation",
+      "created": "2026-07-15",
+      "last_confirmed": ""
+    },
+    {
+      "rule_id": "R-006",
+      "scope": {
+        "symbol": "PAXG-USDT",
+        "strategy": "volatility_expansion",
+        "side": "*",
+        "regime": "trend_down__vol_normal"
+      },
+      "condition": {
+        "feature": "adx",
+        "op": "<",
+        "value": 18
+      },
+      "action": "VETO",
+      "evidence": {
+        "signal_ids": [
+          "d12321e44a0a457fa17e71b81ca2ba37",
+          "f5543a980f3d4cbe8aa30b8c08e191e1",
+          "87fa56ed66f24b04b102115325847ed2",
+          "ff7c1b8bef114cf1af012e825ecf588f",
+          "8b36071894154edda044400ea5d21336",
+          "81297c08e2224022a337cef2e4e4536e",
+          "53eabe3b9264458d81f9af8cf60446fe",
+          "588a779ffcf649b28ce4ba962b6e7444",
+          "dcdfd76491b9450485e492853bd94b6d",
+          "15a7c955d4594b37bd1c4dc1703cadd2",
+          "f7cb02797a494dfa8ea5d9c62d482a3d",
+          "01586de7bd164b4c95919aee34b58bfe",
+          "0537c1d2b4db4e5ea4b2b5140cfb68bf",
+          "7c9beec0bf3c4a89ba03d1456ed7520d",
+          "59a1bd71b7a94e16a687aace6b8e4a66"
+        ],
+        "n_cited": 15,
+        "llm_rationale": "This cluster is strongly negative at n=20 with expectancy=-0.874R, so low-trend conditions should be blocked for PAXG-USDT volatility_expansion."
+      },
+      "status": "probation",
+      "created": "2026-07-14T21:24:55.376958+00:00",
+      "last_confirmed": "2026-07-14T21:24:55.376958+00:00"
+    },
+    {
+      "rule_id": "R-007",
+      "scope": {
+        "symbol": "PAXG-USDT",
+        "strategy": "volatility_expansion",
+        "side": "*",
+        "regime": "trend_up__vol_high"
+      },
+      "condition": {
+        "feature": "minus_di",
+        "op": "<",
+        "value": 20
+      },
+      "action": "VETO",
+      "evidence": {
+        "signal_ids": [
+          "69e14529bb714033968ea9cda6149c1b",
+          "3d3a8c3561c144ce9323eb0a0089926a",
+          "58cc5bf3ae3c43b4baa459f193ab0d32",
+          "2fbce9bbd8f74b118a82f015a901cb02",
+          "e97dc15fc0184c2d85047ad47d3bd539",
+          "a754d5b216cf4e0890fb7ea7b3671bb7",
+          "360248cf8fb94c7aab94b8da27bba84e",
+          "365cb108e5cb45d69afd409fe610d3a9",
+          "072ef18e97994bff9e43a6fd41579ae0",
+          "2b8cefdaf52f448dbd7e602616b9f5c4",
+          "ab0be24642444f60a8d4d8a80a433a11",
+          "4dc6d2d5bf124f899fc6a6b475122434",
+          "57b9af9d11dc41e6a6c8d75a76a9b4b9",
+          "ec4044459621471eae9ec7e00bb84e96",
+          "fb6a6e4759d9491f9252db967a12f092"
+        ],
+        "n_cited": 15,
+        "llm_rationale": "Trend-up high-volatility volatility_expansion remains poor at n=15 with expectancy=-0.515R; weak downside directional pressure should be filtered."
+      },
+      "status": "probation",
+      "created": "2026-07-14T21:24:55.376958+00:00",
+      "last_confirmed": "2026-07-14T21:24:55.376958+00:00"
+    },
+    {
+      "rule_id": "R-008",
+      "scope": {
+        "symbol": "PAXG-USDT",
+        "strategy": "volatility_expansion",
+        "side": "*",
+        "regime": "trend_up__vol_normal"
+      },
+      "condition": {
+        "feature": "volume_ratio",
+        "op": "<",
+        "value": 0.3
+      },
+      "action": "VETO",
+      "evidence": {
+        "signal_ids": [
+          "ec661fe47e344a96bc212e51c90d4b8c",
+          "1e44fbb38bb5420aa72bc0819c861f63",
+          "334afd1ab5a3454a899b41f62d811881",
+          "3bbe8c1541b84a88b92ea62311a91e84",
+          "e2e6e5c2276841d29a2d1269b9a3ad8b",
+          "07875bf8eb9049c6a6e5d85fdc684ec9"
+        ],
+        "n_cited": 6,
+        "llm_rationale": "This pocket is negative at n=6 with expectancy=-0.766R, and low participation/volume is a plausible failure mode to block."
+      },
+      "status": "probation",
+      "created": "2026-07-14T21:24:55.376958+00:00",
+      "last_confirmed": "2026-07-14T21:24:55.376958+00:00"
+    },
+    {
+      "rule_id": "R-009",
+      "scope": {
+        "symbol": "PAXG-USDT",
+        "strategy": "volatility_expansion",
+        "side": "*",
+        "regime": "trend_down__vol_normal"
+      },
+      "condition": {
+        "feature": "adx",
+        "op": "<",
+        "value": 18
+      },
+      "action": "VETO",
+      "evidence": {
+        "signal_ids": [
+          "d12321e44a0a457fa17e71b81ca2ba37",
+          "f5543a980f3d4cbe8aa30b8c08e191e1",
+          "87fa56ed66f24b04b102115325847ed2",
+          "ff7c1b8bef114cf1af012e825ecf588f",
+          "8b36071894154edda044400ea5d21336",
+          "81297c08e2224022a337cef2e4e4536e",
+          "53eabe3b9264458d81f9af8cf60446fe",
+          "588a779ffcf649b28ce4ba962b6e7444",
+          "dcdfd76491b9450485e492853bd94b6d",
+          "15a7c955d4594b37bd1c4dc1703cadd2",
+          "f7cb02797a494dfa8ea5d9c62d482a3d",
+          "01586de7bd164b4c95919aee34b58bfe",
+          "0537c1d2b4db4e5ea4b2b5140cfb68bf",
+          "7c9beec0bf3c4a89ba03d1456ed7520d",
+          "59a1bd71b7a94e16a687aace6b8e4a66"
+        ],
+        "n_cited": 15,
+        "llm_rationale": "This cluster is clearly negative at n=20 and expectancy=-0.874R, so weak-trend conditions should be blocked more aggressively."
+      },
+      "status": "probation",
+      "created": "2026-07-15T15:30:22.494391+00:00",
+      "last_confirmed": "2026-07-15T15:30:22.494391+00:00"
+    },
+    {
+      "rule_id": "R-010",
+      "scope": {
+        "symbol": "PAXG-USDT",
+        "strategy": "volatility_expansion",
+        "side": "*",
+        "regime": "trend_up__vol_high"
+      },
+      "condition": {
+        "feature": "minus_di",
+        "op": "<",
+        "value": 20
+      },
+      "action": "VETO",
+      "evidence": {
+        "signal_ids": [
+          "69e14529bb714033968ea9cda6149c1b",
+          "3d3a8c3561c144ce9323eb0a0089926a",
+          "58cc5bf3ae3c43b4baa459f193ab0d32",
+          "2fbce9bbd8f74b118a82f015a901cb02",
+          "e97dc15fc0184c2d85047ad47d3bd539",
+          "a754d5b216cf4e0890fb7ea7b3671bb7",
+          "360248cf8fb94c7aab94b8da27bba84e",
+          "365cb108e5cb45d69afd409fe610d3a9",
+          "072ef18e97994bff9e43a6fd41579ae0",
+          "2b8cefdaf52f448dbd7e602616b9f5c4",
+          "ab0be24642444f60a8d4d8a80a433a11",
+          "4dc6d2d5bf124f899fc6a6b475122434",
+          "57b9af9d11dc41e6a6c8d75a76a9b4b9",
+          "ec4044459621471eae9ec7e00bb84e96",
+          "fb6a6e4759d9491f9252db967a12f092"
+        ],
+        "n_cited": 15,
+        "llm_rationale": "This cluster is negative at n=15 and expectancy=-0.515R, matching the existing directional weakness in PAXG-USDT volatility_expansion during uptrend/high-volatility conditions."
+      },
+      "status": "probation",
+      "created": "2026-07-15T15:30:22.494391+00:00",
+      "last_confirmed": "2026-07-15T15:30:22.494391+00:00"
+    },
+    {
+      "rule_id": "R-011",
+      "scope": {
+        "symbol": "PAXG-USDT",
+        "strategy": "volatility_expansion",
+        "side": "*",
+        "regime": "trend_up__vol_normal"
+      },
+      "condition": {
+        "feature": "volume_ratio",
+        "op": "<",
+        "value": 0.3
+      },
+      "action": "VETO",
+      "evidence": {
+        "signal_ids": [
+          "ec661fe47e344a96bc212e51c90d4b8c",
+          "1e44fbb38bb5420aa72bc0819c861f63",
+          "334afd1ab5a3454a899b41f62d811881",
+          "3bbe8c1541b84a88b92ea62311a91e84",
+          "e2e6e5c2276841d29a2d1269b9a3ad8b",
+          "07875bf8eb9049c6a6e5d85fdc684ec9"
+        ],
+        "n_cited": 6,
+        "llm_rationale": "This cluster is negative at n=6 and expectancy=-0.766R; low participation in a weak uptrend should be filtered out."
+      },
+      "status": "probation",
+      "created": "2026-07-15T15:30:22.494391+00:00",
+      "last_confirmed": "2026-07-15T15:30:22.494391+00:00"
+    }
+  ]
+}

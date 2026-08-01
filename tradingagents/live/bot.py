@@ -1,9 +1,10 @@
 """Headless hybrid trading bot — event-driven; universe from live/config.py by default.
 
 Usage:
-    # Continuous engine — trades everything in LIVE_UNIVERSE (no --ticker needed)
+    # Continuous engine — trades everything in LIVE_UNIVERSE (LLM off by default)
     python -m tradingagents.live.bot
-    python -m tradingagents.live.bot --no-llm -v
+    python -m tradingagents.live.bot -v
+    python -m tradingagents.live.bot --llm -v
 
     # Optional override: single/multi ticker (class auto or --asset-class)
     python -m tradingagents.live.bot --ticker BTC-USDT
@@ -15,7 +16,7 @@ Edit the universe in ``tradingagents/live/config.py``::
 
     LIVE_UNIVERSE = {
         "crypto": ["BTC-USDT", "ETH-USDT"],
-        "forex": ["EUR-USDT"],
+        "forex": ["EUR-USDT", "GBP-USDT"],
         "gold": ["PAXG-USDT"],
     }
 
@@ -130,10 +131,12 @@ def run_engine(
     *,
     asset_class: str | None = None,
     poll_seconds: float = DEFAULT_POLL_SECONDS,
-    enable_llm: bool = True,
+    enable_llm: bool = False,
     debug: bool = False,
     poll_once: bool = False,
     use_live_universe: bool = True,
+    execution_mode: str | None = None,
+    exchange_profile: str | None = None,
 ) -> TradingEngine | dict[str, Any]:
     """Start the event-driven TradingEngine (default live runtime).
 
@@ -142,6 +145,11 @@ def run_engine(
     asset-class YAML (merged with ``defaults.yaml``).
     """
     config = build_bot_config()
+    engine_kwargs: dict[str, Any] = {}
+    if execution_mode:
+        engine_kwargs["execution_mode"] = execution_mode
+    if exchange_profile:
+        engine_kwargs["exchange_profile"] = exchange_profile
     if tickers:
         engine = TradingEngine(
             [_normalize_ticker(t) for t in tickers],
@@ -150,6 +158,7 @@ def run_engine(
             poll_seconds=poll_seconds,
             enable_llm=enable_llm,
             debug=debug,
+            **engine_kwargs,
         )
     elif use_live_universe:
         pairs = expand_live_universe(LIVE_UNIVERSE)
@@ -163,6 +172,7 @@ def run_engine(
             poll_seconds=poll_seconds,
             enable_llm=enable_llm,
             debug=debug,
+            **engine_kwargs,
         )
     else:
         raise ValueError("No tickers and LIVE_UNIVERSE disabled")
@@ -180,6 +190,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Headless TradingAgents live bot. Default: continuous engine over "
             "LIVE_UNIVERSE in tradingagents/live/config.py (no --ticker needed). "
+            "LLM validation is OFF by default; pass --llm to enable. "
             "Use --once with one --ticker for a single hybrid run."
         ),
     )
@@ -233,9 +244,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Binance REST sync once (debug) then exit — no WebSocket",
     )
     parser.add_argument(
+        "--llm",
+        action="store_true",
+        help="Enable LLM hybrid validation (off by default in Phase 1)",
+    )
+    parser.add_argument(
         "--no-llm",
         action="store_true",
-        help="Skip LLM agents; open paper positions on score gate alone",
+        help="Deprecated: LLM is off by default (kept for compatibility)",
     )
     parser.add_argument(
         "--debug",
@@ -254,6 +270,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Only warnings/errors (hides candle tick + heartbeat logs)",
     )
+    parser.add_argument(
+        "--execution",
+        choices=("paper", "binance-testnet", "lighter"),
+        default=None,
+        help=(
+            "Order execution mode (default: EXECUTION_MODE in live/config.py). "
+            "binance-testnet mirrors paper trades as real testnet orders."
+        ),
+    )
+    parser.add_argument(
+        "--exchange-profile",
+        choices=("frictionless", "binance", "binance-testnet", "lighter"),
+        default=None,
+        help=(
+            "Fee/slippage profile for paper fills "
+            "(default: EXCHANGE_PROFILE in live/config.py; currently lighter)."
+        ),
+    )
     return parser
 
 
@@ -269,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         level = logging.INFO
     configure_live_logging(level)
     tickers = args.tickers or []
+    enable_llm = bool(args.llm) and not bool(args.no_llm)
     try:
         if args.once:
             if len(tickers) != 1:
@@ -291,21 +326,23 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if tickers:
-            console(f"Starting live bot tickers={tickers} llm={not args.no_llm}")
+            console(f"Starting live bot tickers={tickers} llm={enable_llm}")
         else:
             console(
                 f"Starting live bot from LIVE_UNIVERSE "
                 f"({sum(len(v) for v in LIVE_UNIVERSE.values())} symbols) "
-                f"llm={not args.no_llm}"
+                f"llm={enable_llm}"
             )
         result = run_engine(
             tickers or None,
             asset_class=args.asset_class,
             poll_seconds=args.poll_seconds,
-            enable_llm=not args.no_llm,
+            enable_llm=enable_llm,
             debug=args.debug,
             poll_once=args.poll_once,
             use_live_universe=not tickers,
+            execution_mode=args.execution,
+            exchange_profile=args.exchange_profile,
         )
         if args.poll_once and isinstance(result, dict):
             import json

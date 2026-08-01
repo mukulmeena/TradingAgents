@@ -43,7 +43,7 @@ class MarketContextService:
             if runtime.bars_5m is None or runtime.bars_5m.empty:
                 logger.warning("No 5m bars for context refresh: %s", runtime.asset)
                 return
-            params = self.params.load(runtime.asset_class)
+            params = self.params.load(runtime.asset_class, symbol=runtime.asset)
             frames = {
                 Timeframe.M5: runtime.bars_5m,
                 Timeframe.M15: aggregate_ohlcv(runtime.bars_5m, Timeframe.M15),
