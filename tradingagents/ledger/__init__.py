@@ -7,6 +7,7 @@ from tradingagents.ledger.schema import (
     compute_fingerprint,
     effective_risk_dollars,
     risk_based_size,
+    risk_to_stop_size,
 )
 from tradingagents.ledger.writer import TradeLedger
 
@@ -18,11 +19,14 @@ __all__ = [
     "MemoryGateEngine",
     "Playbook",
     "CircuitBreakers",
+    "PropRiskGate",
+    "PropGateResult",
     "build_ledger_row",
     "compute_fingerprint",
     "allocation_size",
     "effective_risk_dollars",
     "risk_based_size",
+    "risk_to_stop_size",
 ]
 
 
@@ -47,4 +51,12 @@ def __getattr__(name: str):
         from tradingagents.ledger.breakers import CircuitBreakers
 
         return CircuitBreakers
+    if name == "PropRiskGate":
+        from tradingagents.ledger.prop_gates import PropRiskGate
+
+        return PropRiskGate
+    if name == "PropGateResult":
+        from tradingagents.ledger.prop_gates import PropGateResult
+
+        return PropGateResult
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

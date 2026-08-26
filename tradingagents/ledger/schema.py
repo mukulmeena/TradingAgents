@@ -156,6 +156,24 @@ def allocation_size(
     return notional / entry_f
 
 
+def risk_to_stop_size(
+    entry: float,
+    stop_loss: float,
+    *,
+    risk_dollars: float,
+) -> float:
+    """Units so that a stop-out loses approximately ``risk_dollars``.
+
+    size = risk_dollars / |entry − stop|
+    Returns 0 when stop distance or risk is non-positive.
+    """
+    stop_dist = abs(float(entry) - float(stop_loss))
+    risk = float(risk_dollars)
+    if stop_dist <= 0 or risk <= 0:
+        return 0.0
+    return risk / stop_dist
+
+
 def risk_based_size(
     entry: float,
     stop_loss: float,
@@ -166,7 +184,9 @@ def risk_based_size(
     leverage_enabled: bool = False,
     max_leverage: float = 1.0,
 ) -> float:
-    """Backward-compatible alias → :func:`allocation_size` (stop ignored)."""
+    """Deprecated Model A alias (stop ignored). Prefer :func:`allocation_size` or
+    :func:`risk_to_stop_size` for prop mode.
+    """
     del stop_loss  # stop no longer drives size (allocation model A)
     return allocation_size(
         entry,

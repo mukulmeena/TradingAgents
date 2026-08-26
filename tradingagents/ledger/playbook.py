@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tradingagents.ledger.symbols import is_gold_symbol
 from tradingagents.quant.types import FeatureSnapshot, TradeCandidate
 
 logger = logging.getLogger(__name__)
@@ -175,6 +176,26 @@ class Playbook:
             self.rules.append(rule)
         else:
             self.rules[self.rules.index(existing)] = rule
+
+    def drop_rules_outside_symbols(
+        self, symbols: list[str] | tuple[str, ...]
+    ) -> list[str]:
+        """Remove rules pinned to a symbol outside ``symbols`` (wildcards kept)."""
+        wanted = {str(s).strip().upper() for s in symbols if str(s).strip()}
+        gold_wanted = any(is_gold_symbol(s) for s in wanted)
+        dropped: list[str] = []
+        kept: list[PlaybookRule] = []
+        for rule in self.rules:
+            raw = str((rule.scope or {}).get("symbol") or "*").strip()
+            if not raw or raw.upper() in {"*", "ANY"}:
+                kept.append(rule)
+                continue
+            if raw.upper() in wanted or (gold_wanted and is_gold_symbol(raw)):
+                kept.append(rule)
+                continue
+            dropped.append(rule.rule_id)
+        self.rules = kept
+        return dropped
 
     def set_status(self, rule_id: str, status: str, *, stamp: str = "") -> bool:
         rule = self.get(rule_id)

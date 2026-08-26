@@ -84,10 +84,40 @@ class ShadowTracker:
     def on_candle_close(self, event: "CandleCloseEvent") -> None:
         if event.timeframe != Timeframe.M5:
             return
-        self.tick(event.asset, event.close_price)
+        self.tick(event.asset, event.close_price, count_bar=True)
+
+    def tick_ohlc(
+        self,
+        symbol: str,
+        open_: float,
+        high: float,
+        low: float,
+        close: float,
+        *,
+        as_of: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        """Shared BT path: O → adverse → favorable → C; one bar credit on Close."""
+        closed: list[dict[str, Any]] = []
+        open_list = self._open.get(symbol.upper()) or []
+        if not open_list:
+            return closed
+        all_short = all(p.direction.lower() == "short" for p in open_list)
+        path = (open_, high, low, close) if all_short else (open_, low, high, close)
+        for i, px in enumerate(path):
+            closed.extend(
+                self.tick(symbol, float(px), as_of=as_of, count_bar=(i == 3))
+            )
+            if not (self._open.get(symbol.upper()) or []):
+                break
+        return closed
 
     def tick(
-        self, symbol: str, price: float, *, as_of: Any | None = None
+        self,
+        symbol: str,
+        price: float,
+        *,
+        as_of: Any | None = None,
+        count_bar: bool = True,
     ) -> list[dict[str, Any]]:
         key = symbol.upper()
         open_list = self._open.get(key) or []
@@ -97,7 +127,8 @@ class ShadowTracker:
         still: list[ShadowPosition] = []
         closed: list[dict[str, Any]] = []
         for pos in open_list:
-            pos.bars_held += 1
+            if count_bar:
+                pos.bars_held += 1
             long = pos.direction.lower() == "long"
             r_now = pnl_in_r(pos.entry, pos.stop_loss, price, long=long)
             if r_now < 0:
