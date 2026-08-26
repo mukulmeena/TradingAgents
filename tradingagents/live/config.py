@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 LIVE_ROOT = Path(__file__).resolve().parent
 REPORTS_DIR = LIVE_ROOT / "reports"
@@ -63,9 +64,11 @@ MAX_PORTFOLIO_HEAT_PCT = 1.30
 #   paper          → internal simulator, costs from EXCHANGE_PROFILE
 #   binance-testnet → mirror orders to Binance Spot testnet (needs
 #                     BINANCE_TESTNET_API_KEY / BINANCE_TESTNET_API_SECRET)
+#   mt5            → FundedNext MT5 (needs running terminal + MetaTrader5 pkg)
 #   lighter        → future live venue; order path not wired yet
+# Prefer CLI: ``--prop-mode`` / ``--execution mt5`` over flipping PROP_MODE here.
 # ---------------------------------------------------------------------------
-EXECUTION_MODE = "paper"  # paper | binance-testnet | lighter
+EXECUTION_MODE = "paper"  # paper | binance-testnet | mt5 | lighter
 # Default matches intended live venue (zero fees). Override via bot --exchange-profile.
 EXCHANGE_PROFILE = "lighter"  # fee/slippage profile used by paper fills
 
@@ -75,6 +78,86 @@ EXCHANGE_PROFILE = "lighter"  # fee/slippage profile used by paper fills
 # Phase 5 finding (bt-p5-3m-binance): EUR-USDT stops ≈5bps vs Binance 26bps
 # round trip → 4.4R fee drag/trade; no reject_below setting can fix that.
 MAX_COST_PER_R = 0.25
+
+# ---------------------------------------------------------------------------
+# FundedNext Stellar 2-Step $100K prop path (non-US / MT5)
+# See .cursor/fundingNext/RULES.md. PROP_MODE=False keeps crypto archive path.
+# Firm limits vs internal buffers: bot must trip before firm breach.
+# ---------------------------------------------------------------------------
+PROP_MODE = False
+PROP_ACCOUNT_SIZE = 50_000.0  # 100_000.0 current demo FN account uses 50k
+PROP_PHASE = "challenge"  # challenge | funded
+# Firm DLL 5% / MLL 10% static — internal caps are the hard bot stops.
+PROP_DLL_PCT = 0.05
+PROP_DLL_INTERNAL_PCT = 0.04
+PROP_MLL_PCT = 0.10
+PROP_MLL_INTERNAL_PCT = 0.08
+# Funded open-risk 3%; enforce internal in both phases for discipline.
+PROP_OPEN_RISK_PCT = 0.03
+PROP_OPEN_RISK_INTERNAL_PCT = 0.025
+# Per-trade slice of initial balance (challenge discipline); also clipped by
+# remaining open-risk budget. Cycle 4: 1.0% — floor-era challenge size so soft
+# speed is comparable (trail stays 1.25). $500 on $50k demo / $1000 on $100k BT.
+PROP_PER_TRADE_RISK_PCT = 0.01
+# Absolute USD ceiling — fail-closed even if pct is raised by mistake.
+# Matches 1.0% of $100k challenge BT; demo $50k still sized by pct ($500).
+PROP_MAX_RISK_DOLLARS_HARD = 1000.0
+# Quick Strike: firm flags ≥30% of profit from ≤30s closes — stay well above.
+PROP_MIN_HOLD_SECONDS = 180
+# FundedNext CFD server time: GMT+3 DST / GMT+2 otherwise (EET/EEST).
+# MCP: help.fundednext.com — DLL resets at 00:00 server time.
+PROP_SERVER_TZ = "Europe/Athens"
+# Prop XAU hygiene — FN shadow audit bt-6m-prop-xau-bo-tp-fn:
+# trend_down__vol_normal vetoes were +72R shadow → unblocked.
+# hour 4 vetoes were +17R shadow → unblocked. Keep hours 1/8 + trend_up__vol_high.
+# Hours are PROP_SERVER_TZ (Europe/Athens), NOT UTC — gate converts as_of → server hour.
+PROP_XAU_BLOCK_HOURS_SERVER: tuple[int, ...] = (1, 8)
+PROP_XAU_BLOCK_REGIMES: tuple[str, ...] = ("trend_up__vol_high",)
+# Prop trail arm (cycle 2): was 0.75 — live winners averaged +0.75R on trail
+# vs +1.50R on TP. Arm later so more trades can reach the 1.6R+ target.
+# Crypto archive keeps TRAIL_ACTIVATE_MFE_R. ATR mult unchanged this cycle.
+PROP_TRAIL_ACTIVATE_MFE_R = 1.25
+PROP_TRAIL_ATR_MULTIPLIER = 1.25
+# BE/trail-arm research CLOSED. BE=0 (`…-nobe-fn`) and BE=1.25 (`…-be125-fn`)
+# are identical (trail already above entry) and lose to floor BE=0.5
+# (PF 1.407 vs 1.515). Do not retune. Crypto: BREAKEVEN_MFE_R.
+PROP_BREAKEVEN_MFE_R = 0.5
+# Live MT5: poll mid/bid/ask for trail/breakeven between M5 closes.
+PROP_TRAIL_TICK_SECONDS = 2.0
+# Paper / offline DLL buffer approximating overnight swap+fees (gold).
+# MT5 live path prefers account equity (already includes swap/fees).
+PROP_SWAP_BUFFER_USD = 25.0
+# Wed (Europe/Athens) commodity triple-swap: scale paper buffer × this.
+PROP_SWAP_WED_MULT = 3.0
+# Funded news blackout half-window (minutes) around HI events.
+PROP_NEWS_WINDOW_MINUTES = 5
+PROP_NEWS_CALENDAR_PATH = LIVE_ROOT.parent.parent / ".cursor" / "fundingNext" / "news_calendar.json"
+# Ops choice (FN allows weekend hold): flatten Fri before gold close; block
+# new opens until Sunday reopen. Times are UTC (XAUUSD.std last Fri bar ~22:00Z).
+PROP_FLAT_WEEKEND = True
+PROP_FRIDAY_FLAT_UTC_HOUR = 20
+PROP_FRIDAY_FLAT_UTC_MINUTE = 0
+PROP_SUNDAY_REOPEN_UTC_HOUR = 22
+PROP_SUNDAY_REOPEN_UTC_MINUTE = 0
+
+# Prop research universe (FundedNext CFD). Does NOT replace LIVE_UNIVERSE crypto archive.
+# Default bars: PAXG-USDT Binance proxy. Flip PROP_PREFER_MT5_HISTORY after
+# ``scripts/export_mt5_klines.py`` writes ``klines_XAUUSD_mt5_5m_*.parquet``.
+PROP_UNIVERSE: dict[str, list[str]] = {
+    "gold": ["XAUUSD"],
+    "forex": [],
+}
+# Live nightly reflection + playbook are gold-only (XAUUSD / GC=F aliases).
+REFLECTION_SYMBOLS: tuple[str, ...] = ("XAUUSD", "GC=F")
+# Prefer native MT5 CFD cache over PAXG alias when present (P4).
+# FundedNext M5 hard-capped ~2026-02-02 (~6m). Prefer flag refuses PAXG fallback.
+PROP_PREFER_MT5_HISTORY = True
+# Optional MT5 terminal path (Windows). Credentials **only** via env:
+# MT5_LOGIN, MT5_PASSWORD, MT5_SERVER, MT5_TERMINAL_PATH (never commit secrets).
+MT5_LOGIN = ""
+MT5_PASSWORD = ""
+MT5_SERVER = ""
+MT5_TERMINAL_PATH = ""
 
 # Episodic trade ledger (Parquet) — sibling of journals/
 LEDGER_DIR = LIVE_ROOT / "ledger"
@@ -89,14 +172,14 @@ DIGESTS_DIR = LIVE_ROOT / "digests"
 BACKTEST_ROOT = LIVE_ROOT / "backtest"
 # Shared 5m klines across all run_ids (3m/6m/12m buckets). Fetch only on miss.
 KLINES_CACHE_DIR = BACKTEST_ROOT / "_klines_cache"
-REFLECTION_WINDOW_DAYS = 7          # period summary for LLM/digest; match weekly reflect
-RULE_PROMOTE_MIN_HITS = 20          # Step E: n≥20 before promotion (was 10)
+REFLECTION_WINDOW_DAYS = 7  # period summary for LLM/digest; match weekly reflect
+RULE_PROMOTE_MIN_HITS = 20  # Step E: n≥20 before promotion (was 10)
 RULE_PROMOTE_MAX_EXPECTANCY = -0.08  # clearer lift required to promote (was -0.05)
-RULE_RETIRE_MIN_HITS = 10           # resolved fired trades before retirement check
-RULE_RETIRE_MIN_EXPECTANCY = 0.05   # fired-trade expectancy >= this => rule blocks winners
-REFLECTION_MIN_EVIDENCE = 5         # cited trades required for an LLM rule (else rejected)
-REFLECTION_MAX_NEW_RULES = 1        # Step E: max 1 new probation rule per night (was 3)
-MAX_PROBATION_RULES = 25            # hard ceiling — retire oldest weak probation over cap
+RULE_RETIRE_MIN_HITS = 10  # resolved fired trades before retirement check
+RULE_RETIRE_MIN_EXPECTANCY = 0.05  # fired-trade expectancy >= this => rule blocks winners
+REFLECTION_MIN_EVIDENCE = 5  # cited trades required for an LLM rule (else rejected)
+REFLECTION_MAX_NEW_RULES = 1  # Step E: max 1 new probation rule per night (was 3)
+MAX_PROBATION_RULES = 25  # hard ceiling — retire oldest weak probation over cap
 
 # ---------------------------------------------------------------------------
 # Phase 4 meta-model (architecture §3.4 / §3.5)
@@ -105,7 +188,7 @@ MAX_PROBATION_RULES = 25            # hard ceiling — retire oldest weak probat
 MODELS_DIR = LIVE_ROOT / "models"
 PWIN_THRESHOLD = 0.55
 PWIN_ENFORCE = False  # log-only until you flip after sandbox validation
-PWIN_SIZE_LOW = 0.45   # p_win below → size × PWIN_MULT_LOW
+PWIN_SIZE_LOW = 0.45  # p_win below → size × PWIN_MULT_LOW
 PWIN_SIZE_HIGH = 0.65  # p_win above → size × PWIN_MULT_HIGH
 PWIN_MULT_LOW = 0.5
 PWIN_MULT_MID = 1.0
@@ -142,19 +225,26 @@ META_FEATURE_KEYS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 # Phase 2 memory-gate thresholds (architecture §3.2 / locked decisions)
 # Soft veto <40 similar samples; hard veto at 40+.
-# ---------------------------------------------------------------------------
+# Locked with FN sleeve bt-6m-prop-xau-tp-fn-v3 — do not raise soft floor.
 GATE_SOFT_MIN_N = 20
 GATE_HARD_MIN_N = 40
 GATE_SOFT_SIZE_MULT = 0.5
 FINGERPRINT_MIN_N = 3
 FINGERPRINT_LOSS_RATE = 0.70
 FINGERPRINT_REPEAT_BARS_15M = 32  # don't re-enter same bad fp within ~8h
+# Live LLM overlay: after Flat / Risk REJECT, block same symbol+strategy+side
+# for N subsequent 15m generate ticks (stops flip-flop on identical setups).
+LLM_STICKY_VETO_BARS_15M = 0
+# When Risk says REDUCE_SIZE without an explicit multiplier, use this fraction.
+LLM_REDUCE_SIZE_DEFAULT_MULT = 0.5
 # Tuned 2026-07-18: shadow audit showed 3-loss/4h cooldown vetoed +314R and
 # the -3R daily stop vetoed +113R over 3 months (allocation-model R is small).
+# FN TP-only: daily_stop @ -6R vetoed +96.6R shadow; PropRiskGate covers DLL —
+# locked at -12R with strategy_regime -12R (v3).
 BREAKER_CONSEC_LOSSES = 5
 BREAKER_COOLDOWN_HOURS = 2.0
-BREAKER_DAILY_LOSS_R = -6.0
-BREAKER_STRATEGY_REGIME_LOSS_R = -5.0
+BREAKER_DAILY_LOSS_R = -12.0
+BREAKER_STRATEGY_REGIME_LOSS_R = -12.0
 BREAKER_STRATEGY_REGIME_DAYS = 7
 GATE_KNN_K = 10
 GATE_FEATURE_KEYS: tuple[str, ...] = (
@@ -198,12 +288,19 @@ LIVE_UNIVERSE: dict[str, list[str]] = {
 }
 
 # Ex-ante regime filter (Frequency v1d).
-# MR: hard-block downtrends, dead ranges, chaotic/flat uptrends.
+# MR: hard-block downtrends and chaotic/flat uptrends. Quiet range
+# (range__vol_low) is unblocked — textbook MR tape.
 # Breakout: allow-list only trend_up__vol_low.
+# Crypto archive: these shared blocks are unused on MT5 (no crypto CFDs).
 MR_REGIME_BLOCK_PREFIXES: tuple[str, ...] = ("trend_down__",)
 MR_REGIME_BLOCK_EXACT: frozenset[str] = frozenset(
-    {"trend_up__vol_high", "range__vol_low", "trend_up__vol_normal"}
+    {"trend_up__vol_high", "trend_up__vol_normal"}
 )
+# Gold / MT5 only — bt-6m-prop-xau-tp-mr-r55-bb1atr-fn: executed MR in
+# range__vol_normal was −$3.7k / net −5.6R; shadows net −58R after costs.
+# Does not apply to crypto. Forex can add the same tag via symbol YAML
+# block_regimes later.
+GOLD_MR_REGIME_BLOCK_EXACT: frozenset[str] = frozenset({"range__vol_normal"})
 BREAKOUT_REGIME_ALLOW: frozenset[str] = frozenset({"trend_up__vol_low"})
 MR_REGIME_SOFT_SIZE: frozenset[str] = frozenset()
 MR_REGIME_SOFT_SIZE_MULT = 0.5
@@ -215,11 +312,43 @@ BREAKOUT_REGIME_SIZE: dict[str, float] = {
 }
 
 
-def strategy_regime_blocked(strategy: str, regime: str) -> bool:
+def _is_gold_scope(symbol: str = "", asset_class: str = "") -> bool:
+    """True for FN gold / MT5 XAU (not crypto, not FX until YAML says so)."""
+    if str(asset_class or "").strip().lower() == "gold":
+        return True
+    from tradingagents.ledger.symbols import is_gold_symbol
+
+    return is_gold_symbol(symbol)
+
+
+def _mr_yaml_block_regimes(params: dict[str, Any] | None) -> frozenset[str]:
+    """Per-symbol ``strategies.range_mean_reversion.block_regimes`` (gold YAML)."""
+    if not params:
+        return frozenset()
+    strat = (params.get("strategies") or {}).get("range_mean_reversion") or {}
+    raw = strat.get("block_regimes") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    return frozenset(str(x).strip() for x in raw if str(x).strip())
+
+
+def strategy_regime_blocked(
+    strategy: str,
+    regime: str,
+    *,
+    symbol: str = "",
+    asset_class: str = "",
+    params: dict[str, Any] | None = None,
+) -> bool:
     """True when this strategy is blocked in the given regime tag."""
     tag = str(regime or "")
     if strategy == "range_mean_reversion":
         if tag in MR_REGIME_BLOCK_EXACT:
+            return True
+        extra: set[str] = set(_mr_yaml_block_regimes(params))
+        if _is_gold_scope(symbol, asset_class):
+            extra.update(GOLD_MR_REGIME_BLOCK_EXACT)
+        if tag in extra:
             return True
         return any(tag.startswith(p) for p in MR_REGIME_BLOCK_PREFIXES)
     if strategy == "breakout":
@@ -227,9 +356,13 @@ def strategy_regime_blocked(strategy: str, regime: str) -> bool:
     return False
 
 
-def mr_regime_blocked(strategy: str, regime: str) -> bool:
+def mr_regime_blocked(
+    strategy: str,
+    regime: str,
+    **kwargs: Any,
+) -> bool:
     """Alias for ``strategy_regime_blocked`` (legacy name)."""
-    return strategy_regime_blocked(strategy, regime)
+    return strategy_regime_blocked(strategy, regime, **kwargs)
 
 
 def mr_regime_size_mult(strategy: str, regime: str) -> float:
@@ -243,6 +376,7 @@ def mr_regime_size_mult(strategy: str, regime: str) -> float:
         if tag in MR_REGIME_SOFT_SIZE:
             return float(MR_REGIME_SOFT_SIZE_MULT)
     return 1.0
+
 
 # Asset-class keys allowed (must have matching assets/*.yaml, or defaults only).
 VALID_LIVE_ASSET_CLASSES: frozenset[str] = frozenset(

@@ -74,12 +74,15 @@ class MarketContextService:
             ctx.last_updated = stamp or ctx.last_updated
             runtime.set_context(ctx)
             logger.debug(
-                "Market context updated %s on %s: bias=%s regime=%s trend=%s score=%.1f",
+                "Market context updated %s on %s: bias=%s "
+                "4h=%s/%+.0f 1h=%s/%+.0f score=%.1f",
                 runtime.asset,
                 force_tf.value if force_tf else "?",
                 ctx.daily_bias.value,
                 ctx.regime_4h.value,
+                ctx.trend_direction_4h,
                 ctx.trend_1h.value,
+                ctx.trend_direction_1h,
                 ctx.market_context_score,
             )
 

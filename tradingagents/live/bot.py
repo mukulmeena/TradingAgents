@@ -6,6 +6,10 @@ Usage:
     python -m tradingagents.live.bot -v
     python -m tradingagents.live.bot --llm -v
 
+    # FundedNext prop soak (MT5 M5 feed + PropRiskGate; paper first)
+    python -m tradingagents.live.bot --prop-mode --universe prop --execution paper
+    python -m tradingagents.live.bot --prop-mode --universe prop --execution mt5
+
     # Optional override: single/multi ticker (class auto or --asset-class)
     python -m tradingagents.live.bot --ticker BTC-USDT
 
@@ -37,6 +41,7 @@ from tradingagents.live.config import (
     DEFAULT_ANALYSTS,
     DEFAULT_POLL_SECONDS,
     LIVE_UNIVERSE,
+    PROP_UNIVERSE,
     expand_live_universe,
 )
 from tradingagents.live.reports_writer import write_live_reports
@@ -48,7 +53,9 @@ logger = logging.getLogger(__name__)
 _CRYPTO_SUFFIXES = ("-USD", "-USDT", "-USDC", "-BTC", "-ETH")
 
 
-def _normalize_ticker(ticker: str) -> str:
+def _normalize_ticker(ticker: str, *, keep_broker: bool = False) -> str:
+    if keep_broker:
+        return str(ticker).strip().upper().rstrip("+")
     try:
         from tradingagents.dataflows.symbol_utils import normalize_symbol
 
@@ -137,22 +144,45 @@ def run_engine(
     use_live_universe: bool = True,
     execution_mode: str | None = None,
     exchange_profile: str | None = None,
+    prop_mode: bool = False,
+    universe_name: str | None = None,
+    feed: str | None = None,
+    max_concurrent: int | None = None,
 ) -> TradingEngine | dict[str, Any]:
     """Start the event-driven TradingEngine (default live runtime).
 
     When ``tickers`` is empty/None and ``use_live_universe`` is True, loads
-    ``LIVE_UNIVERSE`` from ``live/config.py`` so each symbol uses its own
-    asset-class YAML (merged with ``defaults.yaml``).
+    ``LIVE_UNIVERSE`` (or ``PROP_UNIVERSE`` when ``universe_name=prop`` /
+    ``prop_mode``) so each symbol uses its own asset-class YAML.
     """
     config = build_bot_config()
-    engine_kwargs: dict[str, Any] = {}
+    if prop_mode:
+        from tradingagents.live.config import PROP_ACCOUNT_SIZE
+
+        config["equity_usd"] = float(PROP_ACCOUNT_SIZE)
+        config["max_concurrent_positions"] = int(max_concurrent or 2)
+        if not exchange_profile:
+            exchange_profile = "mt5-cfd"
+        if max_concurrent is None:
+            max_concurrent = 2
+
+    engine_kwargs: dict[str, Any] = {
+        "prop_mode": prop_mode,
+        "feed": feed,
+        "max_concurrent": max_concurrent,
+    }
     if execution_mode:
         engine_kwargs["execution_mode"] = execution_mode
     if exchange_profile:
         engine_kwargs["exchange_profile"] = exchange_profile
+
+    keep_broker = bool(prop_mode) or str(feed or "").lower() == "mt5" or (
+        str(execution_mode or "").lower() == "mt5"
+    )
+
     if tickers:
         engine = TradingEngine(
-            [_normalize_ticker(t) for t in tickers],
+            [_normalize_ticker(t, keep_broker=keep_broker) for t in tickers],
             config=config,
             asset_class=asset_class,
             poll_seconds=poll_seconds,
@@ -161,10 +191,16 @@ def run_engine(
             **engine_kwargs,
         )
     elif use_live_universe:
-        pairs = expand_live_universe(LIVE_UNIVERSE)
+        uni_key = (universe_name or ("prop" if prop_mode else "live")).strip().lower()
+        if uni_key == "prop":
+            universe = PROP_UNIVERSE
+            label = "PROP_UNIVERSE"
+        else:
+            universe = LIVE_UNIVERSE
+            label = "LIVE_UNIVERSE"
+        pairs = expand_live_universe(universe)
         console(
-            "Using LIVE_UNIVERSE: "
-            + ", ".join(f"{t}[{c}]" for t, c in pairs)
+            f"Using {label}: " + ", ".join(f"{t}[{c}]" for t, c in pairs)
         )
         engine = TradingEngine(
             universe=pairs,
@@ -191,7 +227,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Headless TradingAgents live bot. Default: continuous engine over "
             "LIVE_UNIVERSE in tradingagents/live/config.py (no --ticker needed). "
             "LLM validation is OFF by default; pass --llm to enable. "
-            "Use --once with one --ticker for a single hybrid run."
+            "Use --once with one --ticker for a single hybrid run. "
+            "FundedNext: --prop-mode --universe prop (paper then --execution mt5)."
         ),
     )
     parser.add_argument(
@@ -234,14 +271,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_POLL_SECONDS,
         help=(
-            "Deprecated for live WS (kept for compatibility). "
+            "Binance: unused (WS). MT5 feed: poll interval for closed M5. "
             f"Default {DEFAULT_POLL_SECONDS}."
         ),
     )
     parser.add_argument(
         "--poll-once",
         action="store_true",
-        help="Binance REST sync once (debug) then exit — no WebSocket",
+        help="Sync once (Binance REST or MT5 rates) then exit — no long-running feed",
     )
     parser.add_argument(
         "--llm",
@@ -272,21 +309,54 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--execution",
-        choices=("paper", "binance-testnet", "lighter"),
+        choices=("paper", "binance-testnet", "lighter", "mt5"),
         default=None,
         help=(
             "Order execution mode (default: EXECUTION_MODE in live/config.py). "
-            "binance-testnet mirrors paper trades as real testnet orders."
+            "paper = simulator; mt5 = FundedNext demo/live terminal orders."
         ),
     )
     parser.add_argument(
         "--exchange-profile",
-        choices=("frictionless", "binance", "binance-testnet", "lighter"),
+        choices=("frictionless", "binance", "binance-testnet", "lighter", "mt5-cfd"),
         default=None,
         help=(
             "Fee/slippage profile for paper fills "
-            "(default: EXCHANGE_PROFILE in live/config.py; currently lighter)."
+            "(default: EXCHANGE_PROFILE; prop-mode forces mt5-cfd)."
         ),
+    )
+    parser.add_argument(
+        "--prop-mode",
+        action="store_true",
+        help=(
+            "Enable FundedNext PropRiskGate at PROP_ACCOUNT_SIZE without "
+            "permanently flipping PROP_MODE in config. Forces concurrent=2, "
+            "mt5-cfd costs, and MT5 feed when --feed is auto."
+        ),
+    )
+    parser.add_argument(
+        "--universe",
+        choices=("live", "prop"),
+        default=None,
+        help=(
+            "Universe source: live=LIVE_UNIVERSE, prop=PROP_UNIVERSE (XAUUSD). "
+            "Default: prop when --prop-mode else live."
+        ),
+    )
+    parser.add_argument(
+        "--feed",
+        choices=("auto", "binance", "mt5"),
+        default=None,
+        help=(
+            "Candle feed. auto → MT5 when prop-mode or --execution mt5, "
+            "else Binance WS."
+        ),
+    )
+    parser.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=None,
+        help="Max open positions (prop-mode default 2).",
     )
     return parser
 
@@ -304,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
     configure_live_logging(level)
     tickers = args.tickers or []
     enable_llm = bool(args.llm) and not bool(args.no_llm)
+    prop_mode = bool(args.prop_mode)
     try:
         if args.once:
             if len(tickers) != 1:
@@ -326,12 +397,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if tickers:
-            console(f"Starting live bot tickers={tickers} llm={enable_llm}")
-        else:
             console(
-                f"Starting live bot from LIVE_UNIVERSE "
-                f"({sum(len(v) for v in LIVE_UNIVERSE.values())} symbols) "
-                f"llm={enable_llm}"
+                f"Starting live bot tickers={tickers} llm={enable_llm} "
+                f"prop_mode={prop_mode}"
+            )
+        else:
+            uni = args.universe or ("prop" if prop_mode else "live")
+            console(
+                f"Starting live bot universe={uni} "
+                f"llm={enable_llm} prop_mode={prop_mode}"
             )
         result = run_engine(
             tickers or None,
@@ -343,6 +417,10 @@ def main(argv: list[str] | None = None) -> int:
             use_live_universe=not tickers,
             execution_mode=args.execution,
             exchange_profile=args.exchange_profile,
+            prop_mode=prop_mode,
+            universe_name=args.universe,
+            feed=args.feed,
+            max_concurrent=args.max_concurrent,
         )
         if args.poll_once and isinstance(result, dict):
             import json

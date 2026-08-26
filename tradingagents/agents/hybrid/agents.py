@@ -83,10 +83,12 @@ def create_technical_agent(llm):
             "A deterministic Feature/Strategy engine already produced the candidate below.\n"
             "RULES:\n"
             "- Do NOT request, invent, or reconstruct raw candle history.\n"
-            "- Use ONLY the structured feature_summary, market_context, alignment_score, "
-            "and selected_candidate fields.\n"
+            "- Use ONLY the structured feature_summary_15m, market_context, alignment_score, "
+            "selected_candidate, and entry_5m_refinement fields.\n"
             "- Focus on: trend vs setup, EMA stack, ADX strength, ATR/volatility regime, "
-            "volume confirmation, S/R / swing structure, 5m entry refinement flags if present.\n\n"
+            "volume confirmation, S/R / swing structure.\n"
+            "- entry_5m_refinement.confirmed is the 5m EMA/trend confirm (true/false). "
+            "Cite close vs ema_fast; do not invent 5m candles.\n\n"
             "Respond with these sections:\n"
             "1) VERDICT: SUPPORT or REJECT\n"
             "2) CONFIDENCE: 0-100\n"
@@ -216,13 +218,18 @@ def create_risk_agent(llm):
             "- Reject poor RR, conflicting agent verdicts, or weak alignment_score.\n"
             "- Prefer smaller size or FLAT when macro/sentiment contradict technicals.\n"
             "- State explicit invalidation and max adverse excursion logic.\n"
-            "- Do not use raw OHLCV.\n\n"
-            "Respond with:\n"
-            "1) VERDICT: APPROVE / REDUCE_SIZE / REJECT\n"
-            "2) CONFIDENCE: 0-100\n"
-            "3) RR ASSESSMENT\n"
-            "4) CONFLICTS ACROSS AGENTS\n"
-            "5) HARD INVALIDATION\n"
+            "- Do not use raw OHLCV.\n"
+            "- Output MUST be a single JSON object only (no markdown prose outside JSON).\n\n"
+            "JSON schema (all keys required):\n"
+            "{\n"
+            '  "verdict": "APPROVE" | "REDUCE_SIZE" | "REJECT",\n'
+            '  "confidence": 0-100,\n'
+            '  "size_multiplier": 0.0-1.0,  // REJECT→0, APPROVE→1, REDUCE_SIZE→e.g. 0.5\n'
+            '  "rr_assessment": "string",\n'
+            '  "conflicts": "string",\n'
+            '  "invalidation": "string",\n'
+            '  "notes": "string"\n'
+            "}\n"
             f"{instrument_context}\n\n"
             f"Technical:\n{state.get('technical_validation') or state.get('market_report') or ''}\n\n"
             f"Macro:\n{state.get('macro_validation') or state.get('news_report') or ''}\n\n"
@@ -232,9 +239,29 @@ def create_risk_agent(llm):
         )
         result = llm.invoke([HumanMessage(content=prompt)])
         content = result.content if hasattr(result, "content") else str(result)
+        from tradingagents.live.runtime.llm_decision import (
+            format_risk_gate_markdown,
+            parse_risk_gate_from_text,
+        )
+
+        gate = parse_risk_gate_from_text(str(content))
+        if gate is None:
+            # Fail closed if Risk output is unparseable.
+            gate = {
+                "verdict": "REJECT",
+                "confidence": 50.0,
+                "size_multiplier": 0.0,
+                "rr_assessment": "Unparseable Risk agent output — fail closed.",
+                "conflicts": "",
+                "invalidation": "Risk JSON missing/invalid",
+                "notes": str(content)[:800],
+                "source": "parse_fail_closed",
+            }
+        rendered = format_risk_gate_markdown(gate)
         return {
-            "messages": [AIMessage(content=content)],
-            "risk_validation": content,
+            "messages": [AIMessage(content=rendered)],
+            "risk_validation": rendered,
+            "risk_gate": gate,
             "sender": "Risk Agent",
         }
 
@@ -315,6 +342,7 @@ def create_hybrid_debate_node(llm):
             "You are the Hybrid Debate synthesizer. Produce the FINAL trade decision.\n"
             "RULES:\n"
             "- Prefer FLAT if Risk VERDICT is REJECT or majority agents REJECT.\n"
+            "- If Risk size_multiplier < 1, keep the trade direction but note reduced size.\n"
             "- If executing, keep entry/SL/TP consistent with the candidate unless Risk "
             "explicitly reduces size (note size_multiplier 0-1).\n"
             "- Never invent OHLCV.\n\n"
@@ -325,6 +353,7 @@ def create_hybrid_debate_node(llm):
             "- RISKS (3 max)\n"
             "- ENTRY / SL / TP\n"
             "- INVALIDATION\n"
+            f"RISK_GATE_JSON:\n{json.dumps(state.get('risk_gate') or {}, indent=2, default=str)}\n\n"
             f"DEBATE:\n{render_debate(debate)}\n\nPAYLOAD:\n{_payload(state)}\n"
             + get_language_instruction()
         )
@@ -335,6 +364,8 @@ def create_hybrid_debate_node(llm):
         if candidate is not None:
             direction = candidate.direction
         lower = content.lower()
+        risk_gate = state.get("risk_gate") if isinstance(state.get("risk_gate"), dict) else {}
+        risk_verdict = str(risk_gate.get("verdict") or "").upper()
         risk_text = (state.get("risk_validation") or "").lower()
         exec_text = (state.get("execution_plan") or "").lower()
 
@@ -347,8 +378,8 @@ def create_hybrid_debate_node(llm):
             "verdict: reject",
             "verdict**: reject",
         )
-        if any(w in lower for w in flat_markers) or any(
-            w in risk_text for w in ("verdict: reject", "verdict**: reject")
+        if risk_verdict == "REJECT" or any(w in lower for w in flat_markers) or any(
+            w in risk_text for w in ('"verdict": "reject"', "verdict: reject", "verdict**: reject")
         ):
             direction = TradeDirection.FLAT
         elif any(w in exec_text for w in ("verdict: flat", "verdict: wait")):

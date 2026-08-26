@@ -90,4 +90,5 @@ class AgentState(MessagesState):
     macro_validation: Annotated[str, "Macro agent validation"]
     sentiment_validation: Annotated[str, "Sentiment agent validation"]
     risk_validation: Annotated[str, "Risk agent validation"]
+    risk_gate: Annotated[dict, "Structured Risk agent gate (verdict/size_multiplier/...)"]
     execution_plan: Annotated[str, "Execution agent plan"]

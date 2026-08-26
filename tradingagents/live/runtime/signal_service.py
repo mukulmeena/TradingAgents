@@ -12,6 +12,7 @@ from tradingagents.ledger.schema import (
     allocation_size,
     build_ledger_row,
     effective_risk_dollars,
+    risk_to_stop_size,
     side_from_direction,
 )
 from tradingagents.ledger.shadow import ShadowTracker
@@ -21,11 +22,21 @@ from tradingagents.live.config import (
     DEFAULT_POSITION_SIZE,
     EQUITY_USD,
     LEVERAGE_ENABLED,
+    LLM_STICKY_VETO_BARS_15M,
     MAX_CONCURRENT_POSITIONS,
     MAX_COST_PER_R,
     MAX_LEVERAGE,
     MAX_PORTFOLIO_HEAT_PCT,
     META_TRAIN_ALLOWLIST,
+    PROP_ACCOUNT_SIZE,
+    PROP_MAX_RISK_DOLLARS_HARD,
+    PROP_MODE,
+    PROP_OPEN_RISK_INTERNAL_PCT,
+    PROP_PER_TRADE_RISK_PCT,
+    PROP_PHASE,
+    PROP_SERVER_TZ,
+    PROP_XAU_BLOCK_HOURS_SERVER,
+    PROP_XAU_BLOCK_REGIMES,
     PWIN_ENFORCE,
     PWIN_THRESHOLD,
     mr_regime_size_mult,
@@ -37,7 +48,10 @@ from tradingagents.live.runtime.events import CandleCloseEvent
 from tradingagents.quant.data import aggregate_ohlcv
 from tradingagents.quant.entry_refinement import refine_entry_5m
 from tradingagents.quant.features.engine import FeatureEngine
-from tradingagents.quant.market_context.alignment import compute_alignment_score
+from tradingagents.quant.market_context.alignment import (
+    compute_alignment_score,
+    compute_directional_alignment,
+)
 from tradingagents.quant.parameters.manager import ParameterManager
 from tradingagents.quant.pipeline import build_agent_context_payload
 from tradingagents.quant.regime.detector import RegimeDetector
@@ -93,6 +107,8 @@ class SignalGenerationService:
         fee_model: Any | None = None,
         max_concurrent_positions: int = MAX_CONCURRENT_POSITIONS,
         max_portfolio_heat_pct: float = MAX_PORTFOLIO_HEAT_PCT,
+        prop_risk_gate: Any | None = None,
+        soak_log_enabled: bool = True,
     ):
         self.assets = assets
         self.params = params or ParameterManager()
@@ -126,6 +142,28 @@ class SignalGenerationService:
         self._portfolio_lock = threading.Lock()
         # Optional ExecutionService — mirrors opens to a real venue (testnet)
         self.execution: Any | None = None
+        # FundedNext prop gate — idle unless PROP_MODE or explicit instance
+        if prop_risk_gate is not None:
+            self.prop_risk_gate = prop_risk_gate
+        elif PROP_MODE:
+            from tradingagents.ledger.prop_gates import PropRiskGate
+
+            self.prop_risk_gate = PropRiskGate(enabled=True)
+        else:
+            self.prop_risk_gate = None
+        self.prop_progress = None
+        self.prop_news_gate = None
+        # Live P6 soak JSONL — must stay False in BacktestRunner
+        self.soak_log_enabled = bool(soak_log_enabled)
+        # LLM sticky veto: key → remaining 15m generate ticks
+        self._llm_sticky: dict[str, int] = {}
+        if self.prop_risk_gate is not None:
+            from tradingagents.ledger.prop_progress import PropProgressTracker
+            from tradingagents.live.runtime.prop_news_gate import PropNewsGate
+
+            phase = str(getattr(self.prop_risk_gate, "phase", PROP_PHASE) or PROP_PHASE)
+            self.prop_progress = PropProgressTracker(phase=phase)
+            self.prop_news_gate = PropNewsGate(phase=phase)
 
     def on_candle_close(self, event: CandleCloseEvent) -> None:
         if event.timeframe != Timeframe.M15:
@@ -166,6 +204,11 @@ class SignalGenerationService:
         return self.max_concurrent_positions
 
     def _portfolio_heat_ok(self, extra_notional: float = 0.0) -> bool:
+        # Prop path sizes by risk-to-stop; gold/FX notionals routinely exceed
+        # equity (broker leverage). Crypto Model-A heat must not veto those —
+        # PropRiskGate already caps $ risk vs initial balance.
+        if self._prop_sizing_active():
+            return True
         eq = float(self.equity_usd)
         if eq <= 0:
             return False
@@ -208,7 +251,118 @@ class SignalGenerationService:
         stop_bps = stop_dist / entry * 10_000.0
         return round_trip_bps / stop_bps
 
+    def _prop_sizing_active(self) -> bool:
+        gate = self.prop_risk_gate
+        if gate is not None:
+            return bool(getattr(gate, "enabled", False))
+        return bool(PROP_MODE)
+
+    def _decay_llm_sticky(self, symbol: str) -> None:
+        """Count down sticky windows for this symbol on each 15m generate."""
+        if not self._llm_sticky:
+            return
+        sym = str(symbol or "").upper().replace("-", "").replace("_", "")
+        prefix = f"{sym}|"
+        dead: list[str] = []
+        for key, left in list(self._llm_sticky.items()):
+            if not str(key).startswith(prefix):
+                continue
+            nxt = int(left) - 1
+            if nxt <= 0:
+                dead.append(key)
+            else:
+                self._llm_sticky[key] = nxt
+        for key in dead:
+            self._llm_sticky.pop(key, None)
+
+    def _llm_sticky_remaining(self, key: str) -> int:
+        return max(0, int(self._llm_sticky.get(key, 0) or 0))
+
+    def _set_llm_sticky(self, key: str) -> None:
+        bars = max(1, int(LLM_STICKY_VETO_BARS_15M))
+        self._llm_sticky[key] = bars
+
+    def _prop_weekend_entry_reasons(self, *, when: Any | None) -> list[str]:
+        """Veto opens Fri flat cutoff → Sun reopen when prop mode is on."""
+        if not self._prop_sizing_active():
+            return []
+        try:
+            from tradingagents.ledger.prop_weekend import block_new_entries_for_weekend
+
+            if block_new_entries_for_weekend(when):
+                return ["prop_weekend_flat"]
+        except Exception:  # noqa: BLE001
+            logger.exception("weekend entry block check failed")
+        return []
+
+    def _prop_xau_hygiene_reasons(
+        self,
+        *,
+        symbol: str,
+        regime: str,
+        when: Any | None,
+    ) -> list[str]:
+        """Veto weak XAU hours/regimes under prop mode (v6 diagnosis)."""
+        if not self._prop_sizing_active():
+            return []
+        sym = str(symbol or "").upper().replace("-", "").replace("_", "")
+        if not (sym.startswith("XAU") or sym in ("GC=F", "GOLD", "PAXGUSDT", "PAXGUSD")):
+            return []
+        reasons: list[str] = []
+        reg = str(regime or "").strip()
+        if reg in PROP_XAU_BLOCK_REGIMES:
+            reasons.append(f"prop_xau_regime:{reg}")
+        hour = None
+        if when is not None:
+            try:
+                from zoneinfo import ZoneInfo
+
+                ts = when
+                if getattr(ts, "tzinfo", None) is None:
+                    from datetime import timezone as _tz
+
+                    ts = ts.replace(tzinfo=_tz.utc)
+                hour = int(ts.astimezone(ZoneInfo(PROP_SERVER_TZ)).hour)
+            except Exception:  # noqa: BLE001
+                hour = None
+        if hour is not None and int(hour) in set(PROP_XAU_BLOCK_HOURS_SERVER):
+            reasons.append(f"prop_xau_hour:{hour}")
+        return reasons
+
+    def _prop_risk_dollars_budget(self, candidate: TradeCandidate) -> float:
+        """USD risk for the next trade: min(per-trade, remaining open-risk, hard cap).
+
+        FundedNext measures risk vs initial balance — use prop gate account
+        size when present (matches BT ``--equity``), else ``PROP_ACCOUNT_SIZE``.
+        ``PROP_MAX_RISK_DOLLARS_HARD`` is an absolute fail-closed ceiling.
+        """
+        if self.prop_risk_gate is not None:
+            account = float(self.prop_risk_gate.account_size)
+        else:
+            account = float(PROP_ACCOUNT_SIZE)
+        open_cap = account * float(PROP_OPEN_RISK_INTERNAL_PCT)
+        per_trade = account * float(PROP_PER_TRADE_RISK_PCT)
+        from tradingagents.ledger.prop_gates import position_risk_dollars
+
+        used = sum(position_risk_dollars(p) for p in self._all_open_positions())
+        remaining = max(0.0, open_cap - used)
+        hard = float(PROP_MAX_RISK_DOLLARS_HARD)
+        budget = min(per_trade, remaining)
+        if hard > 0:
+            budget = min(budget, hard)
+        return budget
+
     def _position_size(self, candidate: TradeCandidate) -> float:
+        if self._prop_sizing_active():
+            risk_dollars = self._prop_risk_dollars_budget(candidate)
+            size = risk_to_stop_size(
+                float(candidate.entry),
+                float(candidate.stop_loss),
+                risk_dollars=risk_dollars,
+            )
+            if size <= 0:
+                return 0.0
+            return size
         size = allocation_size(
             candidate.entry,
             equity_usd=self.equity_usd,
@@ -225,7 +379,8 @@ class SignalGenerationService:
         reserved = self._reserved_notional()
         available = max(0.0, float(self.equity_usd) - reserved)
         notional = abs(float(size) * float(candidate.entry))
-        return {
+        prop = self._prop_sizing_active()
+        extras: dict[str, Any] = {
             "equity_before": float(self.equity_usd),
             "base_risk_pct": float(self.base_risk_pct),
             "reserved_notional": round(reserved, 4),
@@ -239,7 +394,17 @@ class SignalGenerationService:
             "size": float(size),
             "entry": float(candidate.entry),
             "stop_loss": float(candidate.stop_loss),
+            "sizing_model": "risk_to_stop" if prop else "allocation_a",
         }
+        if prop:
+            extras["prop_account_size"] = float(PROP_ACCOUNT_SIZE)
+            extras["prop_per_trade_risk_pct"] = float(PROP_PER_TRADE_RISK_PCT)
+            extras["prop_open_risk_internal_pct"] = float(PROP_OPEN_RISK_INTERNAL_PCT)
+            extras["prop_max_risk_dollars_hard"] = float(PROP_MAX_RISK_DOLLARS_HARD)
+            extras["prop_risk_budget_usd"] = round(
+                self._prop_risk_dollars_budget(candidate), 4
+            )
+        return extras
 
     def _log_and_shadow(
         self,
@@ -279,6 +444,37 @@ class SignalGenerationService:
                     self.ledger_index.add_row(row.to_dict())
                 except Exception:  # noqa: BLE001
                     logger.exception("ledger_index add_row failed")
+            try:
+                if self.soak_log_enabled:
+                    from tradingagents.live.runtime.soak_log import append_soak_decision
+
+                    append_soak_decision(
+                        symbol=runtime.asset,
+                        decision=decision,
+                        reasons=list(veto_reasons or []),
+                        strategy=str(candidate.strategy_name or ""),
+                        signal_id=str(row.signal_id or ""),
+                        ts=ts or row.ts,
+                    )
+                if self.prop_progress is not None:
+                    when = None
+                    raw = ts or getattr(row, "ts", None)
+                    if raw:
+                        from datetime import datetime
+
+                        try:
+                            when = datetime.fromisoformat(
+                                str(raw).replace("Z", "+00:00")
+                            )
+                        except ValueError:
+                            when = None
+                    self.prop_progress.record_decision(
+                        decision=decision,
+                        when=when,
+                        signal_id=str(row.signal_id or ""),
+                    )
+            except Exception:  # noqa: BLE001 — never break signal path
+                logger.debug("soak_decision hook failed", exc_info=True)
             if decision == "VETOED" and self.shadow_tracker is not None:
                 self.shadow_tracker.register(
                     signal_id=row.signal_id,
@@ -307,6 +503,7 @@ class SignalGenerationService:
         regime: str,
         features: Any,
         now: Any | None = None,
+        log: bool = True,
     ) -> tuple[float, list[str], str]:
         """Returns (size_mult, veto_reasons, summary). Fail-open → (1.0, [], '')."""
         if self.memory_gate is None:
@@ -319,13 +516,133 @@ class SignalGenerationService:
                 features=features,
                 now=now,
             )
-            console(result.summary)
+            if log:
+                console(result.summary)
             if result.hard_veto:
                 return 0.0, list(result.reasons), result.summary
             return float(result.size_mult), list(result.reasons), result.summary
         except Exception:  # noqa: BLE001
             logger.exception("memory gate invoke failed — fail-open")
             return 1.0, ["gate_error_fail_open"], "gates: error (fail-open)"
+
+    def _hard_gates_before_llm(
+        self,
+        runtime: AssetRuntime,
+        candidate: TradeCandidate,
+        *,
+        regime: str,
+        features: Any,
+        when: Any | None,
+        now: Any | None = None,
+    ) -> tuple[list[str], str]:
+        """Hard vetoes that must skip LLM (hygiene / weekend / Q1_hard / playbook / Q3).
+
+        Soft size-downs are not returned — LLM still runs on those.
+        ``when`` is used for weekend/hygiene (bar stamp). ``now`` is used for
+        memory gates and must match the later open-path call (live: None → utcnow).
+        """
+        reasons: list[str] = []
+        reasons.extend(self._prop_weekend_entry_reasons(when=when))
+        reasons.extend(
+            self._prop_xau_hygiene_reasons(
+                symbol=runtime.asset, regime=regime, when=when
+            )
+        )
+        if reasons:
+            return reasons, "gates: " + "; ".join(reasons)
+        size_mult, gate_reasons, summary = self._run_memory_gates(
+            symbol=runtime.asset,
+            candidate=candidate,
+            regime=regime,
+            features=features,
+            now=now,
+            log=False,
+        )
+        if size_mult <= 0:
+            return list(gate_reasons), summary or (
+                "gates: " + "; ".join(gate_reasons)
+            )
+        return [], summary
+
+    def _mark_prices(self) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for key, rt in self.assets.items():
+            bars = getattr(rt, "bars_5m", None)
+            if bars is None or getattr(bars, "empty", True):
+                continue
+            try:
+                out[str(key).upper()] = float(bars["close"].iloc[-1])
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+
+    def _all_open_positions(self) -> list[Any]:
+        rows: list[Any] = []
+        for rt in self.assets.values():
+            rows.extend(list(rt.positions))
+        return rows
+
+    def _mt5_mark_equity(self) -> float | None:
+        """Broker equity (incl. swap/fees) when ExecutionService has MT5 adapter."""
+        exec_svc = self.execution
+        if exec_svc is None:
+            return None
+        adapter = getattr(exec_svc, "adapter", None)
+        if adapter is None or not hasattr(adapter, "get_balance"):
+            return None
+        try:
+            bal = adapter.get_balance()
+            eq = float(bal.get("equity") or 0.0)
+            return eq if eq > 0 else None
+        except Exception:  # noqa: BLE001
+            logger.debug("mt5 mark equity read failed", exc_info=True)
+            return None
+
+    def _run_prop_gate(
+        self,
+        *,
+        candidate: TradeCandidate,
+        size: float,
+        now: Any | None = None,
+        symbol: str = "",
+    ) -> tuple[bool, list[str], str]:
+        """Returns (ok, reasons, summary). Skip when prop gate unset."""
+        gate = self.prop_risk_gate
+        if gate is None:
+            return True, [], ""
+        # Funded news window (challenge allows)
+        if self.prop_news_gate is not None:
+            try:
+                ok_n, reasons_n, summary_n = self.prop_news_gate.evaluate(
+                    symbol=symbol or getattr(candidate, "symbol", "") or "",
+                    when=now,
+                    phase=str(getattr(gate, "phase", PROP_PHASE)),
+                )
+                if not ok_n:
+                    console(summary_n)
+                    return False, list(reasons_n), summary_n
+            except Exception:  # noqa: BLE001
+                logger.exception("prop news gate failed — fail-closed")
+                return False, ["prop_news_error"], "prop_news: error (fail-closed)"
+        try:
+            result = gate.evaluate_open(
+                entry=float(candidate.entry),
+                stop_loss=float(candidate.stop_loss),
+                size=float(size),
+                equity_usd=float(self.equity_usd),
+                open_positions=self._all_open_positions(),
+                mark_prices=self._mark_prices(),
+                when=now,
+                mark_equity_override=self._mt5_mark_equity(),
+            )
+            console(result.summary)
+            if result.hard_veto:
+                return False, list(result.reasons), result.summary
+            return True, list(result.reasons), result.summary
+        except Exception:  # noqa: BLE001
+            # Prop path must not fail-open into a firm breach.
+            logger.exception("prop gate invoke failed — fail-closed")
+            return False, ["prop_gate_error"], "prop: error (fail-closed)"
 
     def _predict_p_win(
         self,
@@ -365,6 +682,7 @@ class SignalGenerationService:
         features_15m = None
         feat_5m = None
         signal_ts = ""
+        self._decay_llm_sticky(runtime.asset)
 
         with runtime.lock:
             if runtime.bars_5m is None or runtime.bars_5m.empty:
@@ -393,15 +711,20 @@ class SignalGenerationService:
 
             raw_candidates = self.strategies.generate(features_15m, context, params)
             # Regime-Gated MR v1: drop MR candidates in blocked regimes before scoring.
+            def _regime_blocked(name: str) -> bool:
+                return strategy_regime_blocked(
+                    name,
+                    regime_tag,
+                    symbol=runtime.asset,
+                    asset_class=runtime.asset_class,
+                    params=params,
+                )
+
             n_regime_blocked = sum(
-                1
-                for c in raw_candidates
-                if strategy_regime_blocked(c.strategy_name, regime_tag)
+                1 for c in raw_candidates if _regime_blocked(c.strategy_name)
             )
             candidates = [
-                c
-                for c in raw_candidates
-                if not strategy_regime_blocked(c.strategy_name, regime_tag)
+                c for c in raw_candidates if not _regime_blocked(c.strategy_name)
             ]
             scored: list[TradeCandidate] = []
             for cand in candidates:
@@ -445,12 +768,32 @@ class SignalGenerationService:
             )
             best.alignment_score = align
             best.candidate_score = self.scorer.score(best, params, alignment_score=align)
+            directional_alignment = compute_directional_alignment(
+                context,
+                best,
+                features_15m,
+                feat_5m,
+                params,
+            )
+            runtime.journal.append(
+                {
+                    "event": "deterministic_alignment",
+                    **directional_alignment,
+                }
+            )
+            console(
+                f"Alignment {runtime.asset} {best.direction.value}: "
+                f"HTF={directional_alignment['htf_sync']} "
+                f"LTF={directional_alignment['ltf_sync']} "
+                f"score={directional_alignment['directional_score']:.1f} "
+                f"→ {directional_alignment['recommendation']} (log-only)"
+            )
             tier = self.router.route(
                 best.candidate_score, params, strategy=best.strategy_name
             )
 
             # Safety net: if best somehow still matches a blocked regime, veto.
-            if best is not None and strategy_regime_blocked(best.strategy_name, regime_tag):
+            if best is not None and _regime_blocked(best.strategy_name):
                 tier = RoutingTier.REJECT
                 regime_reject = f"regime_block:{regime_tag}"
             else:
@@ -487,6 +830,8 @@ class SignalGenerationService:
                     "stop": best.stop_loss,
                     "tp": best.take_profit,
                     "regime": regime_tag,
+                    "alignment_score": best.alignment_score,
+                    "directional_alignment": directional_alignment,
                 }
             )
 
@@ -548,6 +893,7 @@ class SignalGenerationService:
 
         final_state = None
         payload: dict[str, Any] | None = None
+        llm_decision = None
         if result is not None and tier != RoutingTier.REJECT:
             with runtime.lock:
                 sentiment = dict(runtime.sentiment_cache)
@@ -555,8 +901,116 @@ class SignalGenerationService:
             payload = build_agent_context_payload(
                 result, sentiment_cache=sentiment or None, alt_data_cache=alt or None
             )
+            # Hard gates before LLM — do not pay for SUPPORT then VETO.
+            if best is not None and self.llm_invoker is not None:
+                snap_pre = features_15m if features_15m is not None else feat_5m
+                skip_reasons, skip_summary = self._hard_gates_before_llm(
+                    runtime,
+                    best,
+                    regime=regime_tag,
+                    features=snap_pre or {},
+                    when=as_of or signal_ts,
+                    now=as_of,
+                )
+                if skip_reasons:
+                    size = self._position_size(best)
+                    self._log_and_shadow(
+                        runtime,
+                        best,
+                        features=snap_pre or {},
+                        regime=regime_tag,
+                        decision="VETOED",
+                        size=size,
+                        veto_reasons=skip_reasons,
+                        ts=signal_ts,
+                        gate_results=skip_summary,
+                        p_win=self._predict_p_win(
+                            symbol=runtime.asset,
+                            candidate=best,
+                            regime=regime_tag,
+                            features=snap_pre or {},
+                        ),
+                    )
+                    console(
+                        f"Signal {runtime.asset}: PRE-LLM VETO "
+                        f"{'; '.join(skip_reasons)}"
+                    )
+                    runtime.journal.append(
+                        {
+                            "event": "pre_llm_veto",
+                            "reasons": list(skip_reasons),
+                            "gate_results": skip_summary,
+                        }
+                    )
+                    from tradingagents.live.runtime.persistence import (
+                        write_signal_decision_report,
+                    )
+
+                    write_signal_decision_report(
+                        runtime, result_payload=payload, final_state=None
+                    )
+                    return result
+            # Sticky LLM Flat/Risk-REJECT: skip re-debate on same setup.
+            sticky_key = ""
+            if best is not None and self.llm_invoker is not None:
+                from tradingagents.live.runtime.llm_decision import sticky_setup_key
+
+                sticky_key = sticky_setup_key(
+                    runtime.asset,
+                    best.strategy_name,
+                    best.direction.value,
+                )
+                left = self._llm_sticky_remaining(sticky_key)
+                if left > 0:
+                    size = self._position_size(best)
+                    snap = features_15m if features_15m is not None else feat_5m
+                    self._log_and_shadow(
+                        runtime,
+                        best,
+                        features=snap or {},
+                        regime=regime_tag,
+                        decision="VETOED",
+                        size=size,
+                        veto_reasons=[f"llm_sticky_veto:left={left}"],
+                        ts=signal_ts,
+                        gate_results=(
+                            f"gates: llm sticky veto — same setup blocked "
+                            f"({left}×15m left)"
+                        ),
+                        p_win=self._predict_p_win(
+                            symbol=runtime.asset,
+                            candidate=best,
+                            regime=regime_tag,
+                            features=snap or {},
+                        ),
+                    )
+                    console(
+                        f"Signal {runtime.asset}: LLM STICKY VETO "
+                        f"{best.strategy_name} {best.direction.value} "
+                        f"left={left}"
+                    )
+                    return result
             if self.llm_invoker is not None:
-                final_state = self.llm_invoker(result, runtime, payload)
+                try:
+                    final_state = self.llm_invoker(result, runtime, payload)
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "LLM invoker failed for %s — fail-closed (no open)",
+                        runtime.asset,
+                    )
+                    final_state = None
+                from tradingagents.live.runtime.llm_decision import (
+                    parse_llm_trade_decision,
+                )
+
+                llm_decision = parse_llm_trade_decision(final_state)
+                if llm_decision.sticky and sticky_key:
+                    self._set_llm_sticky(sticky_key)
+                    console(
+                        f"Signal {runtime.asset}: LLM sticky armed "
+                        f"{sticky_key} bars={LLM_STICKY_VETO_BARS_15M} "
+                        f"({llm_decision.reason})"
+                    )
             # Persist qualified-signal report (with or without LLM)
             from tradingagents.live.runtime.persistence import write_signal_decision_report
 
@@ -573,7 +1027,54 @@ class SignalGenerationService:
         ):
             size = self._position_size(best)
             snap = features_15m if features_15m is not None else feat_5m
-            approved = self._decision_approves(final_state, best)
+            if llm_decision is None and final_state is not None:
+                from tradingagents.live.runtime.llm_decision import (
+                    parse_llm_trade_decision,
+                )
+
+                llm_decision = parse_llm_trade_decision(final_state)
+            if llm_decision is not None:
+                approved = bool(llm_decision.approved)
+                if approved and float(llm_decision.size_mult) < 1.0:
+                    size *= float(llm_decision.size_mult)
+                    console(
+                        f"Signal {runtime.asset}: LLM size×"
+                        f"{float(llm_decision.size_mult):.2f} "
+                        f"({llm_decision.reason}) → {size:.6f}"
+                    )
+            else:
+                approved = self._decision_approves(final_state, best)
+
+            # LLM path requested but no usable decision → never open full-size.
+            if self.llm_invoker is not None:
+                llm_missing = (
+                    final_state is None
+                    or llm_decision is None
+                    or str(getattr(llm_decision, "reason", "")) == "no_llm"
+                )
+                if llm_missing:
+                    self._log_and_shadow(
+                        runtime,
+                        best,
+                        features=snap or {},
+                        regime=regime_tag,
+                        decision="VETOED",
+                        size=size,
+                        veto_reasons=["llm_unavailable"],
+                        ts=signal_ts,
+                        gate_results="gates: llm unavailable — fail-closed",
+                        p_win=self._predict_p_win(
+                            symbol=runtime.asset,
+                            candidate=best,
+                            regime=regime_tag,
+                            features=snap or {},
+                        ),
+                    )
+                    console(
+                        f"Signal {runtime.asset}: LLM UNAVAILABLE VETO "
+                        f"(fail-closed, no open)"
+                    )
+                    return result
 
             if size <= 0:
                 self._log_and_shadow(
@@ -596,6 +1097,61 @@ class SignalGenerationService:
                 console(
                     f"Signal {runtime.asset}: VETO insufficient available equity "
                     f"(equity={self.equity_usd:.2f} reserved={self._reserved_notional():.2f})"
+                )
+                return result
+
+            # Prop: no new risk into weekend gap (Fri flat → Sun reopen).
+            weekend_veto = self._prop_weekend_entry_reasons(when=as_of or signal_ts)
+            if weekend_veto:
+                self._log_and_shadow(
+                    runtime,
+                    best,
+                    features=snap or {},
+                    regime=regime_tag,
+                    decision="VETOED",
+                    size=size,
+                    veto_reasons=weekend_veto,
+                    ts=signal_ts,
+                    gate_results="gates: " + "; ".join(weekend_veto),
+                    p_win=self._predict_p_win(
+                        symbol=runtime.asset,
+                        candidate=best,
+                        regime=regime_tag,
+                        features=snap or {},
+                    ),
+                )
+                console(
+                    f"Signal {runtime.asset}: PROP WEEKEND VETO "
+                    f"{'; '.join(weekend_veto)}"
+                )
+                return result
+
+            # Prop XAU hygiene: skip historically weak hours / regimes (v6).
+            hygiene = self._prop_xau_hygiene_reasons(
+                symbol=runtime.asset,
+                regime=regime_tag,
+                when=as_of or signal_ts,
+            )
+            if hygiene:
+                self._log_and_shadow(
+                    runtime,
+                    best,
+                    features=snap or {},
+                    regime=regime_tag,
+                    decision="VETOED",
+                    size=size,
+                    veto_reasons=hygiene,
+                    ts=signal_ts,
+                    gate_results="gates: " + "; ".join(hygiene),
+                    p_win=self._predict_p_win(
+                        symbol=runtime.asset,
+                        candidate=best,
+                        regime=regime_tag,
+                        features=snap or {},
+                    ),
+                )
+                console(
+                    f"Signal {runtime.asset}: PROP XAU VETO {'; '.join(hygiene)}"
                 )
                 return result
 
@@ -723,6 +1279,35 @@ class SignalGenerationService:
                             f"→ {size:.6f}"
                         )
 
+            # FundedNext prop gate (after final size; idle when PROP_MODE=False)
+            prop_ok, prop_reasons, prop_summary = self._run_prop_gate(
+                candidate=best,
+                size=size,
+                now=as_of,
+                symbol=runtime.asset,
+            )
+            if not prop_ok:
+                reasons = list(gate_reasons) + list(prop_reasons)
+                summary = (gate_summary or "gates:") + f" | {prop_summary}"
+                self._log_and_shadow(
+                    runtime,
+                    best,
+                    features=snap or {},
+                    regime=regime_tag,
+                    decision="VETOED",
+                    size=size,
+                    veto_reasons=reasons or ["prop_gate"],
+                    ts=signal_ts,
+                    gate_results=summary,
+                    p_win=p_win,
+                )
+                console(
+                    f"Signal {runtime.asset}: PROP VETO "
+                    f"{best.strategy_name} {best.direction.value} "
+                    f"reasons={prop_reasons}"
+                )
+                return result
+
             with self._portfolio_lock:
                 # Decide EXECUTED vs VETOED *before* logging so every ledger row
                 # gets an outcome (real or shadow). An EXECUTED row without a
@@ -777,11 +1362,6 @@ class SignalGenerationService:
                         },
                     )
                     runtime.positions.append(pos)
-                    if self.execution is not None:
-                        try:
-                            self.execution.submit_open(pos)
-                        except Exception:  # noqa: BLE001 — mirror never blocks
-                            logger.exception("execution submit_open failed")
                     runtime.journal.append(
                         {
                             "event": "position_opened",
@@ -796,12 +1376,18 @@ class SignalGenerationService:
                             "gates": gate_summary,
                         }
                     )
-                    console(
-                        f"Position OPEN {runtime.asset} {pos.direction} "
-                        f"@ {pos.entry:.2f} SL={pos.stop_loss:.2f} TP={pos.take_profit:.2f} "
-                        f"size={pos.size:.6f} score={best.candidate_score:.1f} "
-                        f"tier={tier.value} regime={regime_tag}"
-                    )
+                    if self.execution is not None:
+                        try:
+                            self.execution.submit_open(pos)
+                        except Exception:  # noqa: BLE001 — mirror never blocks
+                            logger.exception("execution submit_open failed")
+                    else:
+                        console(
+                            f"Position OPEN {runtime.asset} {pos.direction} "
+                            f"@ {pos.entry:.2f} SL={pos.stop_loss:.2f} TP={pos.take_profit:.2f} "
+                            f"size={pos.size:.6f} score={best.candidate_score:.1f} "
+                            f"tier={tier.value} regime={regime_tag}"
+                        )
                 else:
                     if not approved:
                         reasons = ["llm_reject"]
@@ -836,20 +1422,6 @@ class SignalGenerationService:
         if final_state is None:
             # No LLM configured — open on score gate alone
             return True
-        text = (final_state.get("final_trade_decision") or "").lower()
-        if any(
-            w in text
-            for w in (
-                "reject",
-                "no trade",
-                "do not",
-                "trade direction**: flat",
-                "trade direction: flat",
-                "direction: flat",
-                "**flat**",
-            )
-        ):
-            return False
-        if "flat" in text and "long" not in text and "short" not in text:
-            return False
-        return True
+        from tradingagents.live.runtime.llm_decision import parse_llm_trade_decision
+
+        return bool(parse_llm_trade_decision(final_state).approved)

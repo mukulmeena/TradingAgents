@@ -40,6 +40,7 @@ def write_continuous_status_snapshot(
     assets: dict[str, AssetRuntime],
     *,
     reports_root: Path | None = None,
+    prop_progress: dict[str, Any] | None = None,
 ) -> Path | None:
     """Periodic status dump under live/reports/continuous/."""
     try:
@@ -52,6 +53,8 @@ def write_continuous_status_snapshot(
             "trade_date": date.today().isoformat(),
             "assets": {},
         }
+        if prop_progress:
+            payload["prop_progress"] = prop_progress
         for asset, runtime in assets.items():
             with runtime.lock:
                 ctx = runtime.get_context()
@@ -67,6 +70,7 @@ def write_continuous_status_snapshot(
                             "size": p.size,
                             "strategy": p.strategy_name,
                             "bars_held_5m": p.bars_held_5m,
+                            "mt5_ticket": p.extras.get("mt5_ticket"),
                         }
                         for p in runtime.positions
                     ],
