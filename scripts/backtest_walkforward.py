@@ -33,6 +33,8 @@ from tradingagents.live.config import (  # noqa: E402
     MAX_CONCURRENT_POSITIONS,
     MAX_LEVERAGE,
     MAX_PORTFOLIO_HEAT_PCT,
+    PROP_ACCOUNT_SIZE,
+    PROP_UNIVERSE,
     expand_live_universe,
 )
 
@@ -44,9 +46,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--months", type=float, default=6.0, help="Lookback months (default 6)")
     p.add_argument("--symbol", "-s", help="Single symbol (default: full LIVE_UNIVERSE)")
     p.add_argument(
+        "--universe",
+        choices=["live", "prop"],
+        default="live",
+        help="Symbol book when --symbol omitted: live=LIVE_UNIVERSE, prop=PROP_UNIVERSE",
+    )
+    p.add_argument(
         "--all",
         action="store_true",
-        help="Explicitly use full LIVE_UNIVERSE (default when --symbol omitted)",
+        help="Explicitly use full selected universe (default when --symbol omitted)",
+    )
+    p.add_argument(
+        "--prop-mode",
+        action="store_true",
+        help="Enable PropRiskGate + risk-to-stop sizing (Stellar 2-Step research)",
     )
     p.add_argument("--no-llm", action="store_true", help="Skip LLM; deterministic reflection only")
     p.add_argument(
@@ -92,7 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--exchange-profile",
         default="binance",
-        choices=["frictionless", "binance", "binance-testnet", "lighter"],
+        choices=["frictionless", "binance", "binance-testnet", "lighter", "mt5-cfd"],
         help="Fee/slippage profile applied to fills (default: binance)",
     )
     p.add_argument(
@@ -129,6 +142,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Retrain meta-model every N UTC days (default: same as --reflect-every when --meta-model set)",
     )
+    p.add_argument(
+        "--bt-ohlc",
+        action="store_true",
+        help=(
+            "Experimental: intrabar OHLC manage path (default off). "
+            "Collapses prop TP+MR PF vs close-only — not for floor runs."
+        ),
+    )
     p.add_argument("--provider", help="LLM provider override")
     p.add_argument("--model", help="LLM model override")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -145,13 +166,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.symbol:
         symbols = [args.symbol]
     else:
-        symbols = [t for t, _ in expand_live_universe(LIVE_UNIVERSE)]
+        book = PROP_UNIVERSE if args.universe == "prop" else LIVE_UNIVERSE
+        symbols = [t for t, _ in expand_live_universe(book)]
         if args.all:
             pass  # already full universe
 
     if not symbols:
-        print("ERROR: no symbols resolved from LIVE_UNIVERSE", file=sys.stderr)
+        print(
+            f"ERROR: no symbols resolved from {'PROP_UNIVERSE' if args.universe == 'prop' else 'LIVE_UNIVERSE'}",
+            file=sys.stderr,
+        )
         return 2
+
+    equity = float(args.equity) if args.equity is not None else EQUITY_USD
+    if args.prop_mode and args.equity is None:
+        equity = float(PROP_ACCOUNT_SIZE)
+    if args.prop_mode and args.exchange_profile == "binance":
+        # Default research friction for prop when caller left binance default.
+        args.exchange_profile = "mt5-cfd"
 
     # Guard: refuse out-dir that points at live ledger/playbook
     if args.out_dir is not None:
@@ -184,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
         seed_playbook=args.seed_playbook,
         llm_provider=args.provider,
         llm_model=args.model,
-        equity_usd=float(args.equity) if args.equity is not None else EQUITY_USD,
+        equity_usd=equity,
         base_risk_pct=float(args.risk_pct) if args.risk_pct is not None else BASE_RISK_PCT,
         leverage_enabled=bool(args.leverage) if args.leverage else LEVERAGE_ENABLED,
         max_leverage=float(args.max_leverage) if args.max_leverage is not None else MAX_LEVERAGE,
@@ -203,6 +235,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.max_heat_pct is not None
             else MAX_PORTFOLIO_HEAT_PCT
         ),
+        prop_mode=bool(args.prop_mode),
+        bt_ohlc=bool(args.bt_ohlc),
     )
     try:
         result = runner.run()

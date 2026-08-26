@@ -2,10 +2,11 @@
 """Nightly reflection job: ledger -> lifecycle -> LLM lessons -> playbook + LEARNINGS.md.
 
 Usage:
-    python scripts/reflect_nightly.py                 # full run (one LLM call)
+    python scripts/reflect_nightly.py                 # gold sleeve (XAUUSD), one LLM call
     python scripts/reflect_nightly.py --no-llm        # deterministic only
     python scripts/reflect_nightly.py --dry-run       # compute + print, write nothing
     python scripts/reflect_nightly.py --model gpt-5.5 # override reflection model
+    python scripts/reflect_nightly.py --all-symbols   # entire ledger (not used for live gold)
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tradingagents.live.config import LEDGER_DIR, REFLECTION_WINDOW_DAYS  # noqa: E402
+from tradingagents.live.config import LEDGER_DIR, REFLECTION_SYMBOLS, REFLECTION_WINDOW_DAYS  # noqa: E402
 from tradingagents.reflection.engine import ReflectionEngine  # noqa: E402
 
 
@@ -32,6 +33,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ledger-dir", type=Path, default=LEDGER_DIR)
     p.add_argument("--provider", help="LLM provider override (default: config llm_provider)")
     p.add_argument("--model", help="LLM model override (default: config quick_think_llm)")
+    p.add_argument(
+        "--symbols",
+        default=",".join(REFLECTION_SYMBOLS),
+        help="Comma-separated symbols (default: gold XAUUSD,GC=F)",
+    )
+    p.add_argument(
+        "--all-symbols",
+        action="store_true",
+        help="Reflect over the entire mixed ledger (do not use for live gold soak)",
+    )
     p.add_argument("-v", "--verbose", action="store_true")
     return p
 
@@ -43,11 +54,16 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    symbols = None
+    if not args.all_symbols:
+        symbols = [s.strip() for s in str(args.symbols).split(",") if s.strip()]
+
     engine = ReflectionEngine(
         ledger_dir=args.ledger_dir,
         window_days=args.window_days,
         llm_provider=args.provider,
         llm_model=args.model,
+        symbols=symbols,
     )
     result = engine.run(use_llm=not args.no_llm, dry_run=args.dry_run)
 
@@ -63,6 +79,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {c.rule_id}: {c.old_status} -> {c.new_status} ({c.reason})")
     else:
         print("\nlifecycle changes: none")
+
+    if result.dropped_rules:
+        print(f"\ndropped non-gold playbook rules: {', '.join(result.dropped_rules)}")
 
     if result.ran_llm:
         print(f"\nLLM: ok — {len(result.lessons)} lessons, "

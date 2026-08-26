@@ -19,7 +19,6 @@ from tradingagents.backtest.summary import (
     print_summary,
     write_summary_files,
 )
-from tradingagents.dataflows.symbol_utils import normalize_symbol
 from tradingagents.exchange.base import fee_model_for_profile
 from tradingagents.ledger.breakers import CircuitBreakers
 from tradingagents.ledger.gates import MemoryGateEngine
@@ -38,6 +37,7 @@ from tradingagents.live.config import (
     MAX_HOLD_BARS_5M,
     MAX_LEVERAGE,
     MAX_PORTFOLIO_HEAT_PCT,
+    PROP_ACCOUNT_SIZE,
     expand_live_universe,
 )
 from tradingagents.live.runtime.asset_state import AssetRuntime
@@ -59,9 +59,14 @@ def _detect_asset_class(ticker: str) -> str:
     t = ticker.upper()
     if any(x in t for x in ("EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF")):
         return "forex"
-    if "PAXG" in t or "XAU" in t:
+    if "PAXG" in t or "XAU" in t or t in ("GC=F", "GOLD"):
         return "gold"
     return "crypto"
+
+
+def _runtime_symbol(ticker: str) -> str:
+    """Broker/research id for AssetRuntime — not Yahoo (GC=F / EURUSD=X)."""
+    return ticker.strip().upper().replace("/", "-")
 
 
 def _is_15m_boundary(ts: pd.Timestamp) -> bool:
@@ -113,6 +118,8 @@ class BacktestRunner:
         exchange_profile: str = "frictionless",
         max_concurrent_positions: int = MAX_CONCURRENT_POSITIONS,
         max_portfolio_heat_pct: float = MAX_PORTFOLIO_HEAT_PCT,
+        prop_mode: bool = False,
+        bt_ohlc: bool = False,
     ) -> None:
         self.months = float(months)
         self.days = max(1, int(round(self.months * 30.4375)))
@@ -123,12 +130,17 @@ class BacktestRunner:
         self.llm_provider = llm_provider
         self.llm_model = llm_model
         self.seed_playbook = Path(seed_playbook) if seed_playbook else SEED_PLAYBOOK
+        self.prop_mode = bool(prop_mode)
+        self.bt_ohlc = bool(bt_ohlc)
+        if self.prop_mode and float(equity_usd) == float(EQUITY_USD):
+            equity_usd = float(PROP_ACCOUNT_SIZE)
         self.starting_equity = float(equity_usd)
         self.base_risk_pct = float(base_risk_pct)
         self.equity_usd = float(equity_usd)
         self.leverage_enabled = bool(leverage_enabled)
         self.max_leverage = float(max_leverage)
         self.fee_model = fee_model_for_profile(exchange_profile)
+        self.exchange_profile = str(exchange_profile)
         self.meta_model_path = meta_model_path
         self.pwin_threshold = pwin_threshold
         self.pwin_enforce = bool(pwin_enforce)
@@ -180,10 +192,9 @@ class BacktestRunner:
         runtimes: dict[str, AssetRuntime] = {}
         cursors: dict[str, int] = {}
         for ticker, asset_class in self.symbol_pairs:
-            try:
-                sym = normalize_symbol(ticker)
-            except Exception:
-                sym = ticker.upper()
+            # Keep broker/research tickers (XAUUSD) — do not Yahoo-map to GC=F
+            # or symbol YAML overrides (symbols/XAUUSD.yaml) never apply.
+            sym = _runtime_symbol(ticker)
             if sym not in bars_by_sym:
                 continue
             rt = AssetRuntime(sym, asset_class=asset_class)
@@ -210,6 +221,19 @@ class BacktestRunner:
                 f"threshold={pwin_threshold:.2f} enforce={self.pwin_enforce}"
             )
 
+        prop_gate = None
+        if self.prop_mode:
+            from tradingagents.ledger.prop_gates import PropRiskGate
+
+            prop_gate = PropRiskGate(
+                enabled=True,
+                account_size=float(self.starting_equity),
+            )
+            print(
+                f"  PropRiskGate ON account=${self.starting_equity:,.0f} "
+                f"profile={self.exchange_profile}"
+            )
+
         signal_svc = SignalGenerationService(
             assets,
             ledger=ledger,
@@ -228,6 +252,8 @@ class BacktestRunner:
             fee_model=self.fee_model,
             max_concurrent_positions=self.max_concurrent_positions,
             max_portfolio_heat_pct=self.max_portfolio_heat_pct,
+            prop_risk_gate=prop_gate,
+            soak_log_enabled=False,
         )
         position_svc = PositionManagementService(
             assets,
@@ -237,6 +263,7 @@ class BacktestRunner:
             equity_account=signal_svc,
             fee_model=self.fee_model,
         )
+        position_svc.prop_risk_gate = prop_gate
 
         reflection = ReflectionEngine(
             ledger_dir=self.run_dir / "ledger",
@@ -324,9 +351,31 @@ class BacktestRunner:
             price = float(window["Close"].iloc[-1])
             as_of = _to_utc_dt(ts)
 
-            closed = position_svc.manage(runtime, price, as_of=as_of)
+            # Default: close-only (authority PF). Optional --bt-ohlc for experiments
+            # (known to collapse TP+MR PF via intrabar SL — not for floor runs).
+            if self.bt_ohlc:
+                closed = position_svc.manage_bar_ohlc(
+                    runtime,
+                    open_=float(window["Open"].iloc[-1]),
+                    high=float(window["High"].iloc[-1]),
+                    low=float(window["Low"].iloc[-1]),
+                    close=price,
+                    as_of=as_of,
+                )
+                shadow.tick_ohlc(
+                    runtime.asset,
+                    float(window["Open"].iloc[-1]),
+                    float(window["High"].iloc[-1]),
+                    float(window["Low"].iloc[-1]),
+                    price,
+                    as_of=as_of,
+                )
+            else:
+                closed = position_svc.manage(
+                    runtime, price, as_of=as_of, count_bar=True
+                )
+                shadow.tick(runtime.asset, price, as_of=as_of, count_bar=True)
             self._apply_closed_pnl(closed, signal_svc)
-            shadow.tick(runtime.asset, price, as_of=as_of)
 
             if _is_15m_boundary(ts):
                 n_15m += 1
@@ -381,6 +430,7 @@ class BacktestRunner:
             "ending_equity": round(self.equity_usd, 2),
             "overall_pnl_usd": round(self.equity_usd - self.starting_equity, 2),
             "base_risk_pct": self.base_risk_pct,
+            "prop_mode": bool(self.prop_mode),
             "leverage_enabled": self.leverage_enabled,
             "max_leverage": self.max_leverage,
             "max_concurrent_positions": self.max_concurrent_positions,
@@ -450,10 +500,7 @@ class BacktestRunner:
         cache.mkdir(parents=True, exist_ok=True)
         print(f"  klines cache: {cache}")
         for ticker, _ in self.symbol_pairs:
-            try:
-                sym = normalize_symbol(ticker)
-            except Exception:
-                sym = ticker.upper()
+            sym = _runtime_symbol(ticker)
             print(f"  loading {ticker} ({self.days}d)...")
             df = fetch_klines_5m(ticker, days=self.days, cache_dir=cache)
             print(f"    -> {sym}: {len(df)} bars")

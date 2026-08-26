@@ -220,10 +220,10 @@ def replay_symbol(
         runtime.last_candle_times["5m"] = last_candle_time(window) or ""
         price = float(window["Close"].iloc[-1])
 
-        # Position + shadow management every 5m (same as live)
-        closed = positions.manage(runtime, price)
+        # Position + shadow management every 5m close (BT authority path)
+        closed = positions.manage(runtime, price, count_bar=True)
         n_close += len(closed)
-        shadow.tick(runtime.asset, price)
+        shadow.tick(runtime.asset, price, count_bar=True)
 
         if not _is_15m_boundary(ts):
             continue
