@@ -10,9 +10,10 @@ import json
 from typing import Any
 
 SYSTEM_PROMPT = """\
-You are the nightly reflection engine of a paper-trading bot. You receive
-aggregated, pre-verified statistics from its trade ledger (executed trades and
+You are the nightly reflection engine of a gold (XAUUSD) prop-trading bot. You receive
+aggregated, pre-verified statistics from its GOLD-ONLY trade ledger (executed trades and
 shadow-tracked vetoed signals, outcomes in R multiples where 1R = risk to stop).
+Do not mention, analyze, or propose rules for any other symbol (no PAXG, EUR, crypto).
 
 In ledger_stats: period_window (also aliased as last_24h) is the CURRENT REVIEW
 PERIOD only (e.g. last 7 days when reflecting weekly). Cluster tables, rule
@@ -33,7 +34,7 @@ Output STRICT JSON only (no markdown fences, no commentary):
   "lessons": ["..."],
   "proposed_rules": [
     {{
-      "scope": {{"symbol": "PAXG-USDT", "strategy": "breakout", "side": "SHORT", "regime": "trend_up__vol_high"}},
+      "scope": {{"symbol": "XAUUSD", "strategy": "trend_pullback", "side": "SHORT", "regime": "trend_up__vol_high"}},
       "condition": {{"feature": "adx", "op": "<", "value": 18}},
       "action": "VETO",
       "rationale": "...",
@@ -44,6 +45,7 @@ Output STRICT JSON only (no markdown fences, no commentary):
 }}
 
 Constraints:
+- scope.symbol must be XAUUSD (or "*" for the gold sleeve). Never PAXG/EUR/crypto.
 - scope keys: symbol/strategy/side/regime, "*" as wildcard. regime may use a
   prefix wildcard like "range__*".
 - condition.feature must be one of: {features}.

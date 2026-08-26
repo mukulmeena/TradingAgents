@@ -14,6 +14,7 @@ from typing import Any
 import pandas as pd
 
 from tradingagents.ledger.playbook import PlaybookRule
+from tradingagents.ledger.symbols import is_gold_symbol
 from tradingagents.live.config import GATE_FEATURE_KEYS, REFLECTION_MIN_EVIDENCE
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,7 @@ def validate_proposed_rule(
     rule_id: str,
     created: str,
     min_evidence: int = REFLECTION_MIN_EVIDENCE,
+    allowed_symbols: list[str] | tuple[str, ...] | None = None,
 ) -> ValidationResult:
     errors: list[str] = []
 
@@ -61,6 +63,16 @@ def validate_proposed_rule(
     for key in scope:
         if key not in ALLOWED_SCOPE_KEYS:
             errors.append(f"scope key {key!r} not allowed")
+    if allowed_symbols:
+        raw_sym = str(scope.get("symbol") or "").strip()
+        if raw_sym and raw_sym.upper() not in {"*", "ANY"}:
+            wanted = {str(s).strip().upper() for s in allowed_symbols}
+            gold_only = all(is_gold_symbol(s) for s in wanted)
+            ok = raw_sym.upper() in wanted or (gold_only and is_gold_symbol(raw_sym))
+            if not ok:
+                errors.append(
+                    f"scope.symbol {raw_sym!r} outside reflection universe {sorted(wanted)}"
+                )
     strat = scope.get("strategy")
     strat_values = strat if isinstance(strat, list) else [strat] if strat else []
     for s in strat_values:

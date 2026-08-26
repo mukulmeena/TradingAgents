@@ -15,7 +15,7 @@ from typing import Any
 
 import pandas as pd
 
-logger = logging.getLogger(__name__)
+from tradingagents.ledger.symbols import is_gold_symbol
 
 # Matches reasons like "playbook_probation:R-004" / "playbook_active:R-001"
 # in either the gate_results summary or the veto_reasons pipe-list.
@@ -23,9 +23,52 @@ _RULE_HIT_RE = re.compile(r"playbook_(?:probation|active):([A-Za-z0-9_-]+)")
 
 MIN_CLUSTER_N = 5  # don't surface clusters below this sample size
 
+logger = logging.getLogger(__name__)
 
-def load_ledger_frame(ledger_root: Path | str) -> pd.DataFrame:
-    """All ledger rows across symbols/months as one DataFrame."""
+
+def _path_matches_symbols(
+    path: Path, symbols: list[str] | tuple[str, ...] | None
+) -> bool:
+    """Skip parquet dirs that cannot be gold when a gold universe is set."""
+    if not symbols:
+        return True
+    folder = path.parent.name
+    wanted = {str(s).strip().upper() for s in symbols if str(s).strip()}
+    gold_wanted = any(is_gold_symbol(s) for s in wanted)
+    upper = folder.upper()
+    if upper in wanted:
+        return True
+    if gold_wanted and is_gold_symbol(folder):
+        return True
+    return False
+
+def filter_ledger_symbols(
+    df: pd.DataFrame, symbols: list[str] | tuple[str, ...] | None
+) -> pd.DataFrame:
+    """Keep rows whose symbol is in ``symbols`` (gold aliases always match XAUUSD)."""
+    if df.empty or not symbols or "symbol" not in df.columns:
+        return df
+    wanted = {str(s).strip().upper() for s in symbols if str(s).strip()}
+    gold_wanted = any(is_gold_symbol(s) for s in wanted)
+
+    def _keep(val: Any) -> bool:
+        text = str(val or "").strip().upper()
+        if text in wanted:
+            return True
+        return gold_wanted and is_gold_symbol(text)
+
+    return df.loc[df["symbol"].map(_keep)].copy()
+
+
+def load_ledger_frame(
+    ledger_root: Path | str,
+    *,
+    symbols: list[str] | tuple[str, ...] | None = None,
+) -> pd.DataFrame:
+    """All ledger rows across symbols/months as one DataFrame.
+
+    ``symbols`` restricts to that universe (live gold soak). Backtests omit it.
+    """
     root = Path(ledger_root)
     frames: list[pd.DataFrame] = []
     if not root.exists():
@@ -33,6 +76,8 @@ def load_ledger_frame(ledger_root: Path | str) -> pd.DataFrame:
     for path in sorted(root.rglob("*.parquet")):
         if any(part.startswith("_") for part in path.parts):
             continue  # verification/dry-run sandboxes
+        if not _path_matches_symbols(path, symbols):
+            continue
         try:
             frames.append(pd.read_parquet(path))
         except Exception:  # noqa: BLE001
@@ -46,7 +91,7 @@ def load_ledger_frame(ledger_root: Path | str) -> pd.DataFrame:
         if col not in df.columns:
             df[col] = ""
         df[col] = df[col].fillna("").astype(str)
-    return df
+    return filter_ledger_symbols(df, symbols)
 
 
 def rule_hits(df: pd.DataFrame) -> pd.DataFrame:

@@ -39,6 +39,10 @@ from tradingagents.reflection.stats import build_reflection_stats, load_ledger_f
 logger = logging.getLogger(__name__)
 
 LESSON_LOG_HEADER = "## Lesson log"
+_FOREIGN_ASSET_RE = re.compile(
+    r"PAXG|EUR-USDT|EURUSD|BTC-USDT|ETH-USDT|BNB-|SOL-USDT|DOGE|crypto book",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -50,6 +54,7 @@ class ReflectionResult:
     lessons: list[str] = field(default_factory=list)
     accepted_rules: list[str] = field(default_factory=list)
     rejected_rules: list[str] = field(default_factory=list)
+    dropped_rules: list[str] = field(default_factory=list)
     digest_text: str = ""
     digest_path: Path | None = None
     learnings_path: Path | None = None
@@ -70,6 +75,7 @@ class ReflectionEngine:
         max_probation: int = MAX_PROBATION_RULES,
         llm_provider: str | None = None,
         llm_model: str | None = None,
+        symbols: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.ledger_dir = Path(ledger_dir)
         self.playbook_path = Path(playbook_path)
@@ -81,6 +87,7 @@ class ReflectionEngine:
         self.max_probation = max_probation
         self.llm_provider = llm_provider
         self.llm_model = llm_model
+        self.symbols = tuple(symbols) if symbols else None
 
     def run(
         self,
@@ -94,9 +101,16 @@ class ReflectionEngine:
             now = now.replace(tzinfo=timezone.utc)
         result = ReflectionResult(dry_run=dry_run)
 
-        df = load_ledger_frame(self.ledger_dir)
+        df = load_ledger_frame(self.ledger_dir, symbols=self.symbols)
         result.stats = build_reflection_stats(df, window_days=self.window_days, now=now)
         playbook = Playbook.load(self.playbook_path)
+        if self.symbols:
+            result.dropped_rules = playbook.drop_rules_outside_symbols(self.symbols)
+            if result.dropped_rules:
+                logger.info(
+                    "dropped non-universe playbook rules: %s",
+                    ",".join(result.dropped_rules),
+                )
 
         result.lifecycle_changes = evaluate_lifecycle(
             playbook, df, now=now, max_probation=self.max_probation
@@ -115,12 +129,18 @@ class ReflectionEngine:
             str(x) for x in (llm_payload.get("lessons") or []) if str(x).strip()
         ][:5]
         result.digest_text = str(llm_payload.get("digest") or "").strip()
+        if self.symbols:
+            result.lessons = [x for x in result.lessons if not _FOREIGN_ASSET_RE.search(x)]
+            if _FOREIGN_ASSET_RE.search(result.digest_text):
+                result.digest_text = _strip_foreign_sentences(result.digest_text)
 
         self._apply_proposed_rules(
             llm_payload.get("proposed_rules") or [], df, playbook, result, now
         )
 
-        playbook_dirty = bool(result.lifecycle_changes or result.accepted_rules)
+        playbook_dirty = bool(
+            result.lifecycle_changes or result.accepted_rules or result.dropped_rules
+        )
         if not dry_run:
             if playbook_dirty:
                 self._backup_playbook(now)
@@ -168,7 +188,7 @@ class ReflectionEngine:
                 for c in result.lifecycle_changes
             ],
             evidence_pool=_evidence_pool(df, min_n=self.min_evidence),
-            learnings_md=self._read_learnings(),
+            learnings_md=_gold_only_learnings_excerpt(self._read_learnings()),
         )
         response = llm.invoke([("system", system), ("user", user)])
         content = getattr(response, "content", response)
@@ -204,6 +224,7 @@ class ReflectionEngine:
                 rule_id=playbook.next_rule_id(),
                 created=stamp,
                 min_evidence=self.min_evidence,
+                allowed_symbols=self.symbols,
             )
             if check.ok and check.rule is not None:
                 playbook.upsert_rule(check.rule)
@@ -230,7 +251,7 @@ class ReflectionEngine:
     def _write_learnings(
         self, playbook: Playbook, result: ReflectionResult, now: datetime
     ) -> Path:
-        prior_log = _extract_lesson_log(self._read_learnings())
+        prior_log = _gold_only_lesson_log(_extract_lesson_log(self._read_learnings()))
         date = now.strftime("%Y-%m-%d")
 
         new_entries = ""
@@ -248,9 +269,9 @@ class ReflectionEngine:
             for r in playbook.rules
         ) or "| — | — | — | — | — |"
 
-        content = f"""# LEARNINGS — live bot memory (auto-generated nightly)
+        content = f"""# LEARNINGS — gold sleeve memory (XAUUSD only, auto-generated nightly)
 
-_Last reflection: {now.isoformat()} — do not hand-edit above the lesson log;
+_Last reflection: {now.isoformat()} — gold only; do not hand-edit above the lesson log;
 this section is regenerated. The lesson log below is append-only._
 
 ## Ledger snapshot
@@ -281,9 +302,9 @@ this section is regenerated. The lesson log below is append-only._
         stats = result.stats
         window = stats.get("period_window") or stats.get("last_24h") or {}
         title = (
-            f"# Reflection digest — {now.strftime('%Y-%m-%d')}"
+            f"# Gold reflection digest — {now.strftime('%Y-%m-%d')} (XAUUSD)"
             if self.window_days > 1
-            else f"# Daily digest — {now.strftime('%Y-%m-%d')}"
+            else f"# Gold daily digest — {now.strftime('%Y-%m-%d')} (XAUUSD)"
         )
 
         lines = [
@@ -367,3 +388,46 @@ def _extract_lesson_log(existing: str) -> str:
     if LESSON_LOG_HEADER not in existing:
         return ""
     return existing.split(LESSON_LOG_HEADER, 1)[1].lstrip("\n")
+
+
+def _strip_foreign_sentences(text: str) -> str:
+    parts = re.split(r"(?<=[.!?])\s+", text.strip())
+    kept = [p for p in parts if p and not _FOREIGN_ASSET_RE.search(p)]
+    return " ".join(kept).strip()
+
+
+def _gold_only_lesson_log(prior: str) -> str:
+    """Keep historical lesson bullets that are about gold; drop PAXG/EUR/crypto."""
+    if not prior.strip():
+        return ""
+    chunks = re.split(r"(?=^### )", prior, flags=re.MULTILINE)
+    kept: list[str] = []
+    for chunk in chunks:
+        text = chunk.strip()
+        if not text:
+            continue
+        lines = text.splitlines()
+        header = lines[0] if lines[0].startswith("### ") else None
+        bullets = [
+            ln
+            for ln in lines
+            if ln.startswith("- ") and not _FOREIGN_ASSET_RE.search(ln)
+        ]
+        if not bullets:
+            continue
+        if header:
+            kept.append(header + "\n\n" + "\n".join(bullets) + "\n")
+        else:
+            kept.append("\n".join(bullets) + "\n")
+    return "\n".join(kept).rstrip() + ("\n" if kept else "")
+
+
+def _gold_only_learnings_excerpt(existing: str, *, cap: int = 4000) -> str:
+    if not existing:
+        return ""
+    log = _gold_only_lesson_log(_extract_lesson_log(existing))
+    head, _, _ = existing.partition(LESSON_LOG_HEADER)
+    if _FOREIGN_ASSET_RE.search(head):
+        head = "# LEARNINGS — gold sleeve (XAUUSD)\n\n"
+    combined = head + LESSON_LOG_HEADER + "\n\n" + log
+    return combined[-cap:]
