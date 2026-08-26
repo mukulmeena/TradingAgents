@@ -27,12 +27,14 @@ def refine_entry_5m(
     """
     engine = feature_engine or FeatureEngine()
     features = engine.compute(bars_5m, Timeframe.M5, params)
+    updated = candidate.model_copy(deep=True)
+    updated.entry_15m = float(candidate.entry)
     close = features.get("close")
     if close <= 0:
-        return candidate, False, features
+        updated.entry_5m_confirmed = False
+        return updated, False, features
 
     confirmed = False
-    updated = candidate.model_copy(deep=True)
     if candidate.direction == TradeDirection.LONG and close >= candidate.entry * 0.999:
         # Prefer a slightly better (lower) fill if price dipped
         updated.entry = min(candidate.entry, close)
@@ -41,6 +43,7 @@ def refine_entry_5m(
         updated.entry = max(candidate.entry, close)
         confirmed = close < features.get("ema_fast") or features.get("trend_direction") <= 0
 
+    updated.entry_5m_confirmed = bool(confirmed)
     # Recalculate RR with refined entry
     risk = abs(updated.entry - updated.stop_loss)
     reward = abs(updated.take_profit - updated.entry)

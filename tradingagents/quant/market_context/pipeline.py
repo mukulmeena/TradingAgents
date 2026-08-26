@@ -42,6 +42,16 @@ class MarketContextPipeline:
             return DailyBias.BEARISH
         return DailyBias.NEUTRAL
 
+    @staticmethod
+    def _trend_direction(features: FeatureSnapshot) -> float:
+        """Normalize a closed-timeframe trend direction to -1 / 0 / +1."""
+        direction = features.get("trend_direction")
+        if direction > 0:
+            return 1.0
+        if direction < 0:
+            return -1.0
+        return 0.0
+
     def _trend_1h(self, features: FeatureSnapshot, params: dict[str, Any]) -> TrendHealth:
         adx = features.get("adx")
         adx_min = float(params.get("indicators", {}).get("adx_trend_threshold", 25))
@@ -106,7 +116,9 @@ class MarketContextPipeline:
             asset=asset.upper(),
             daily_bias=bias,
             regime_4h=regime,
+            trend_direction_4h=self._trend_direction(f_4h),
             trend_1h=trend,
+            trend_direction_1h=self._trend_direction(f_1h),
             major_support=f_d1.get("support") or None,
             major_resistance=f_d1.get("resistance") or None,
             market_context_score=self._context_score(bias, regime.value, trend),

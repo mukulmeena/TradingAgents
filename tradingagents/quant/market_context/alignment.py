@@ -23,6 +23,117 @@ def _direction_sign(direction: TradeDirection) -> float:
     return 0.0
 
 
+def _feature_direction(features: FeatureSnapshot | None) -> float:
+    if features is None:
+        return 0.0
+    direction = features.get("trend_direction")
+    if direction > 0:
+        return 1.0
+    if direction < 0:
+        return -1.0
+    return 0.0
+
+
+def _bias_direction(bias: DailyBias) -> float:
+    if bias == DailyBias.BULLISH:
+        return 1.0
+    if bias == DailyBias.BEARISH:
+        return -1.0
+    return 0.0
+
+
+def _direction_label(direction: float) -> str:
+    if direction > 0:
+        return "bullish"
+    if direction < 0:
+        return "bearish"
+    return "neutral"
+
+
+def _sync_status(candidate_sign: float, timeframe_sign: float) -> str:
+    if candidate_sign == 0 or timeframe_sign == 0:
+        return "neutral"
+    return "aligned" if candidate_sign == timeframe_sign else "opposed"
+
+
+def compute_directional_alignment(
+    context: MarketContext,
+    candidate: TradeCandidate,
+    features_15m: FeatureSnapshot | None,
+    features_5m: FeatureSnapshot | None,
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    """Log-only HTF/LTF directional diagnosis; does not change routing."""
+    sign = _direction_sign(candidate.direction)
+    directions = {
+        "1d": _bias_direction(context.daily_bias),
+        "4h": float(context.trend_direction_4h),
+        "1h": float(context.trend_direction_1h),
+        "15m": _feature_direction(features_15m),
+        "5m": _feature_direction(features_5m),
+    }
+    statuses = {
+        timeframe: _sync_status(sign, direction)
+        for timeframe, direction in directions.items()
+    }
+
+    weights = params.get("alignment_weights", {})
+    frame_weights = {
+        "1d": float(weights.get("daily_bias", 20)),
+        "4h": float(weights.get("regime_4h", 25)),
+        "1h": float(weights.get("trend_1h", 20)),
+        "15m": float(weights.get("strategy_15m", 25)),
+        "5m": float(weights.get("entry_5m", 10)),
+    }
+    points = {"aligned": 100.0, "neutral": 50.0, "opposed": 0.0}
+    total_weight = sum(frame_weights.values())
+    score = (
+        sum(points[statuses[tf]] * frame_weights[tf] for tf in frame_weights)
+        / total_weight
+        if total_weight > 0
+        else 0.0
+    )
+
+    htf_statuses = [statuses[tf] for tf in ("1d", "4h", "1h")]
+    htf_opposed = htf_statuses.count("opposed")
+    htf_aligned = htf_statuses.count("aligned")
+    if htf_opposed >= 2:
+        htf_sync = "opposed"
+    elif htf_aligned >= 2 and htf_opposed == 0:
+        htf_sync = "aligned"
+    else:
+        htf_sync = "mixed"
+
+    ltf_statuses = [statuses[tf] for tf in ("15m", "5m")]
+    if "opposed" in ltf_statuses:
+        ltf_sync = "opposed"
+    elif all(status == "aligned" for status in ltf_statuses):
+        ltf_sync = "aligned"
+    else:
+        ltf_sync = "mixed"
+
+    if ltf_sync == "opposed":
+        recommendation = "VETO"
+    elif htf_sync == "aligned" and ltf_sync == "aligned":
+        recommendation = "ALLOW"
+    else:
+        recommendation = "SIZE_DOWN"
+
+    return {
+        "candidate_direction": candidate.direction.value,
+        "directions": {
+            timeframe: _direction_label(direction)
+            for timeframe, direction in directions.items()
+        },
+        "status": statuses,
+        "htf_sync": htf_sync,
+        "ltf_sync": ltf_sync,
+        "directional_score": round(score, 2),
+        "recommendation": recommendation,
+        "enforced": False,
+    }
+
+
 def compute_alignment_score(
     context: MarketContext,
     candidate: TradeCandidate | None,

@@ -32,24 +32,29 @@ class TrendPullbackStrategy:
         atr_tp = float(risk.get("atr_target_multiplier", 3.0))
         max_pb = float(strat.get("max_pullback_atr", 2.0))
         adx_min = float(ind.get("adx_trend_threshold", 25))
+        require_4h = bool(strat.get("require_4h_trend", False))
+        require_di = bool(strat.get("require_di_agreement", False))
 
         close = features_15m.get("close")
         atr = features_15m.get("atr")
         ema_mid = features_15m.get("ema_mid")
         adx = features_15m.get("adx")
+        plus_di = features_15m.get("plus_di")
+        minus_di = features_15m.get("minus_di")
         if close <= 0 or atr <= 0:
             return None
         if adx < adx_min:
             return None
 
-        bull = (
-            market_context.regime_4h == Regime.BULL_TREND
-            or features_15m.get("ema_bull_stack") >= 1.0
-        )
-        bear = (
-            market_context.regime_4h == Regime.BEAR_TREND
-            or features_15m.get("ema_bear_stack") >= 1.0
-        )
+        htf_bull = market_context.regime_4h == Regime.BULL_TREND
+        htf_bear = market_context.regime_4h == Regime.BEAR_TREND
+        stack_bull = features_15m.get("ema_bull_stack") >= 1.0
+        stack_bear = features_15m.get("ema_bear_stack") >= 1.0
+        if require_4h:
+            bull, bear = htf_bull, htf_bear
+        else:
+            bull = htf_bull or stack_bull
+            bear = htf_bear or stack_bear
         dist = abs(close - ema_mid) / atr
         if dist > max_pb or dist < 0.15:
             return None
@@ -66,6 +71,12 @@ class TrendPullbackStrategy:
             tp = entry - atr_tp * atr
         else:
             return None
+
+        if require_di:
+            if direction == TradeDirection.LONG and plus_di <= minus_di:
+                return None
+            if direction == TradeDirection.SHORT and minus_di <= plus_di:
+                return None
 
         rr = _rr(entry, stop, tp, direction == TradeDirection.LONG)
         if rr < min_rr:
@@ -93,7 +104,11 @@ class TrendPullbackStrategy:
                 "atr": atr,
                 "ema_mid": ema_mid,
                 "adx": adx,
+                "plus_di": plus_di,
+                "minus_di": minus_di,
                 "pullback_atr": dist,
+                "regime_4h_bull": 1.0 if htf_bull else 0.0,
+                "regime_4h_bear": 1.0 if htf_bear else 0.0,
             },
             score_components=components,
             timeframe=Timeframe.M15,

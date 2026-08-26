@@ -97,7 +97,10 @@ class QuantPipeline:
         best = scored[0]
 
         if refine_entry and Timeframe.M5 in frames:
-            best, confirmed, _ = refine_entry_5m(best, frames[Timeframe.M5], params, self.features)
+            best, confirmed, feat_5m = refine_entry_5m(
+                best, frames[Timeframe.M5], params, self.features
+            )
+            features_by_tf[Timeframe.M5] = feat_5m
             align = compute_alignment_score(
                 context, best, features_15m, params, entry_5m_confirmed=confirmed
             )
@@ -154,6 +157,32 @@ def default_quant_config_dir() -> str:
     return str(Path(__file__).resolve().parent / "config")
 
 
+_ENTRY_5M_KEYS = ("close", "ema_fast", "trend_direction")
+
+
+def entry_5m_refinement_payload(
+    result: QuantPipelineResult,
+) -> dict[str, Any] | None:
+    """Compact 5m confirm block for LLM — not a full feature dump."""
+    cand = result.selected_candidate
+    if cand is None:
+        return None
+    feat = result.features_by_tf.get("5m")
+    values = feat.values if feat is not None else {}
+    entry_before = (
+        float(cand.entry_15m) if cand.entry_15m is not None else float(cand.entry)
+    )
+    out: dict[str, Any] = {
+        "confirmed": cand.entry_5m_confirmed,
+        "entry_before": round(entry_before, 6),
+        "entry_after": round(float(cand.entry), 6),
+    }
+    for key in _ENTRY_5M_KEYS:
+        if key in values:
+            out[key] = values[key]
+    return out
+
+
 def build_agent_context_payload(
     result: QuantPipelineResult,
     *,
@@ -185,6 +214,9 @@ def build_agent_context_payload(
             for c in result.candidates
         ],
     }
+    entry_5m = entry_5m_refinement_payload(result)
+    if entry_5m is not None:
+        payload["entry_5m_refinement"] = entry_5m
     if sentiment_cache:
         payload["sentiment_cache"] = sentiment_cache
     if alt_data_cache:

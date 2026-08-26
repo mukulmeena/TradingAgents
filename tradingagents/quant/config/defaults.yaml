@@ -66,6 +66,8 @@ strategies:
     enabled: true
     pullback_ema: 21
     max_pullback_atr: 2.0
+    require_4h_trend: false
+    require_di_agreement: false
   breakout:
     enabled: true
     lookback: 20
@@ -78,3 +80,6 @@ strategies:
     enabled: true
     max_adx: 20
     touch_tolerance_atr: 0.3
+    # Gold sleeve sets use_bollinger_extreme + 1.0 ATR stop; crypto keeps S/R.
+    atr_stop_multiplier: 1.0
+    use_bollinger_extreme: false

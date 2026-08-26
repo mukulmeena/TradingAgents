@@ -24,38 +24,79 @@ class RangeMeanReversionStrategy:
         market_context: MarketContext,
         params: dict[str, Any],
     ) -> TradeCandidate | None:
-        ind = params.get("indicators", {})
         risk = params.get("risk", {})
         strat = params.get("strategy", params.get("strategies", {}).get(self.name, {}))
         min_rr = float(risk.get("min_risk_reward", 1.5))
-        atr_stop = float(risk.get("atr_stop_multiplier", 1.5))
         max_adx = float(strat.get("max_adx", 20))
-        touch_tol = float(strat.get("touch_tolerance_atr", 0.3))
+        use_bb = bool(strat.get("use_bollinger_extreme", False))
+        touch_tol = float(
+            strat.get("touch_tolerance_atr", 0.15 if use_bb else 0.3)
+        )
+        if use_bb:
+            atr_stop = float(strat.get("atr_stop_multiplier", 1.0))
+        else:
+            atr_stop = float(risk.get("atr_stop_multiplier", 1.5))
 
         close = features_15m.get("close")
         atr = features_15m.get("atr")
         support = features_15m.get("support")
         resistance = features_15m.get("resistance")
         bb_mid = features_15m.get("bb_mid") or features_15m.get("sr_mid")
+        bb_lower = features_15m.get("bb_lower")
+        bb_upper = features_15m.get("bb_upper")
         adx = features_15m.get("adx")
-        if close <= 0 or atr <= 0 or resistance <= support:
+        if close <= 0 or atr <= 0:
             return None
-        if adx > max_adx and market_context.regime_4h not in (Regime.RANGE, Regime.LOW_VOLATILITY):
+        if adx > max_adx and market_context.regime_4h not in (
+            Regime.RANGE,
+            Regime.LOW_VOLATILITY,
+        ):
             return None
 
-        near_support = abs(close - support) <= touch_tol * atr
-        near_resist = abs(close - resistance) <= touch_tol * atr
-        if near_support:
-            direction = TradeDirection.LONG
-            entry = close
-            stop = support - atr_stop * atr
-            tp = bb_mid
-        elif near_resist:
-            direction = TradeDirection.SHORT
-            entry = close
-            stop = resistance + atr_stop * atr
-            tp = bb_mid
+        direction: TradeDirection | None = None
+        entry = close
+        stop = 0.0
+        tp = 0.0
+        extreme = 0.0
+
+        bb_ok = (
+            use_bb
+            and bb_lower > 0
+            and bb_upper > bb_lower
+            and bb_mid > 0
+        )
+        if bb_ok:
+            if features_15m.get("bb_squeeze") >= 1.0:
+                return None
+            near_lower = close <= bb_lower + touch_tol * atr
+            near_upper = close >= bb_upper - touch_tol * atr
+            if near_lower:
+                direction = TradeDirection.LONG
+                extreme = bb_lower
+                stop = bb_lower - atr_stop * atr
+                tp = bb_mid
+            elif near_upper:
+                direction = TradeDirection.SHORT
+                extreme = bb_upper
+                stop = bb_upper + atr_stop * atr
+                tp = bb_mid
         else:
+            if resistance <= support:
+                return None
+            near_support = abs(close - support) <= touch_tol * atr
+            near_resist = abs(close - resistance) <= touch_tol * atr
+            if near_support:
+                direction = TradeDirection.LONG
+                extreme = support
+                stop = support - atr_stop * atr
+                tp = bb_mid
+            elif near_resist:
+                direction = TradeDirection.SHORT
+                extreme = resistance
+                stop = resistance + atr_stop * atr
+                tp = bb_mid
+
+        if direction is None:
             return None
 
         rr = _rr(entry, stop, tp, direction == TradeDirection.LONG)
@@ -83,6 +124,11 @@ class RangeMeanReversionStrategy:
                 "close": close,
                 "support": support,
                 "resistance": resistance,
+                "bb_lower": bb_lower,
+                "bb_upper": bb_upper,
+                "bb_mid": bb_mid,
+                "extreme": extreme,
+                "atr_stop_mult": atr_stop,
                 "adx": adx,
             },
             score_components=components,

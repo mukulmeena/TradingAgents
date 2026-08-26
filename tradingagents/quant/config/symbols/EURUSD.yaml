@@ -1,0 +1,13 @@
+# Placeholder for FX sleeve research — enable after dropping 5m parquet cache.
+# File: tradingagents/live/backtest/_klines_cache/klines_EURUSD_5m_365d.parquet
+scoring:
+  reject_below: 60
+strategies:
+  trend_pullback:
+    enabled: false
+  breakout:
+    enabled: true
+  volatility_expansion:
+    enabled: false
+  range_mean_reversion:
+    enabled: true

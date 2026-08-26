@@ -83,7 +83,9 @@ class MarketContext(BaseModel):
     asset: str
     daily_bias: DailyBias = DailyBias.NEUTRAL
     regime_4h: Regime = Regime.RANGE
+    trend_direction_4h: float = 0.0
     trend_1h: TrendHealth = TrendHealth.RANGEBOUND
+    trend_direction_1h: float = 0.0
     major_support: float | None = None
     major_resistance: float | None = None
     market_context_score: float = 0.0
@@ -111,6 +113,9 @@ class TradeCandidate(BaseModel):
     alignment_score: float = 0.0
     timeframe: Timeframe = Timeframe.M15
     invalidation: str = ""
+    # 5m refinement (stamped by refine_entry_5m; None = not evaluated)
+    entry_5m_confirmed: bool | None = None
+    entry_15m: float | None = None
 
 
 class FinalDecision(BaseModel):

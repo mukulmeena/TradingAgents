@@ -56,6 +56,14 @@ class VolatilityExpansionStrategy:
             stop = entry + atr_stop * atr
             tp = entry - atr_tp * atr
 
+        # Optional side allowlist (e.g. prop gold: short-only VE).
+        allow_raw = strat.get("allow_sides")
+        if allow_raw is not None:
+            allow = {str(s).strip().lower() for s in allow_raw}
+            side = "long" if direction == TradeDirection.LONG else "short"
+            if side not in allow:
+                return None
+
         rr = _rr(entry, stop, tp, direction == TradeDirection.LONG)
         if rr < min_rr:
             return None
