@@ -53,6 +53,15 @@ EXCHANGE_PROFILES: dict[str, FeeModel] = {
         taker_bps=10.0, maker_bps=10.0, slippage_bps=3.0, name="binance-testnet"
     ),
     "lighter": FeeModel(taker_bps=0.0, maker_bps=0.0, slippage_bps=2.0, name="lighter"),
+    # FundedNext XAUUSD.std (live 2026-08-03): spread 24pts ≈ 0.60 bps/leg;
+    # metals commission 0.0016% of notional on open ≈ 1.6 bps once.
+    # Model: slip per fill + taker/leg so 2*taker ≈ open-only commission.
+    "mt5-cfd": FeeModel(
+        taker_bps=0.8,
+        maker_bps=0.8,
+        slippage_bps=1.0,
+        name="mt5-cfd",
+    ),
 }
 
 
@@ -100,7 +109,10 @@ class ExchangeAdapter(Protocol):
         side: str,  # BUY | SELL
         quantity: float,
         order_type: str = "MARKET",
+        stop_loss: float | None = None,
+        take_profit: float | None = None,
     ) -> OrderResult:
+        """Submit order. MT5/prop adapters may require stop_loss on opens."""
         ...
 
     def cancel_order(self, symbol: str, order_id: str) -> OrderResult:
