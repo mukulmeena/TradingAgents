@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from tradingagents.quant.time_contract import iso_utc
 from tradingagents.quant.types import FeatureSnapshot, TradeCandidate, TradeDirection
 
 # Features used for setup fingerprint binning (must be numeric).
@@ -56,6 +57,18 @@ class LedgerRow:
     mfe_r: float | None = None
     bars_held: int | None = None
     exit_ts: str | None = None
+    # LS direct attribution (strings; not frozen features)
+    setup_id: str = ""
+    family: str = ""
+    sweep_pool_id: str = ""
+    sweep_kind: str = ""
+    sweep_pool_tag: str = ""
+    sweep_as_of: str = ""
+    mss_as_of: str = ""
+    target_kind: str = ""
+    target_policy: str = ""
+    geometry_ready: str = ""
+    geometry_fail_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -71,7 +84,7 @@ def new_signal_id() -> str:
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return iso_utc()
 
 
 def _bin_edges(value: float, edges: tuple[float, ...]) -> int:
@@ -229,6 +242,27 @@ def build_ledger_row(
     frozen = freeze_features(features)
     side = side_from_direction(candidate.direction)
     fp = compute_fingerprint(symbol, candidate.strategy_name, side, regime, frozen)
+    diag = candidate.diagnostics or {}
+
+    def _diag(key: str) -> str:
+        raw = diag.get(key)
+        if raw is None:
+            return ""
+        return str(raw)
+
+    def _diag_flag(key: str) -> str:
+        raw = diag.get(key)
+        if raw is None or raw == "":
+            return ""
+        if isinstance(raw, bool):
+            return "true" if raw else "false"
+        s = str(raw).strip().lower()
+        if s in ("1", "true", "yes", "confirmed"):
+            return "true"
+        if s in ("0", "false", "no", "rejected"):
+            return "false"
+        return str(raw)
+
     return LedgerRow(
         signal_id=signal_id or new_signal_id(),
         ts=ts or utc_now_iso(),
@@ -250,4 +284,15 @@ def build_ledger_row(
         source=source or "live",
         gate_results=gate_results or "",
         equity_before=float(equity_before) if equity_before is not None else None,
+        setup_id=_diag("setup_id"),
+        family=_diag("family"),
+        sweep_pool_id=_diag("sweep_pool_id"),
+        sweep_kind=_diag("sweep_kind"),
+        sweep_pool_tag=_diag("sweep_pool_tag"),
+        sweep_as_of=_diag("sweep_as_of"),
+        mss_as_of=_diag("mss_as_of"),
+        target_kind=_diag("target_kind") or _diag("tp_kind"),
+        target_policy=_diag("target_policy"),
+        geometry_ready=_diag_flag("geometry_ready"),
+        geometry_fail_reason=_diag("geometry_fail_reason"),
     )

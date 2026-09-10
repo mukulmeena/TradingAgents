@@ -18,6 +18,7 @@ from typing import Any
 
 from tradingagents.live.config import (
     PROP_NEWS_CALENDAR_PATH,
+    PROP_NEWS_STALE_DAYS,
     PROP_NEWS_WINDOW_MINUTES,
     PROP_PHASE,
 )
@@ -68,6 +69,9 @@ class PropNewsGate:
         self._events: list[dict[str, Any]] = []
         self._loaded = False
         self._load_error: str = ""
+        self._updated_at: str = ""
+        self._source: str = ""
+        self._stale = False
 
     def reload(self) -> None:
         self._loaded = False
@@ -86,6 +90,18 @@ class PropNewsGate:
             return
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            self._updated_at = str(data.get("updated_at") or "")
+            self._source = str(data.get("source") or "")
+            stub = "stub" in self._source.lower() or "example" in self._source.lower()
+            stale = True
+            if self._updated_at:
+                try:
+                    ts = datetime.fromisoformat(self._updated_at.replace("Z", "+00:00"))
+                    age = (_as_utc(None) - _as_utc(ts)).total_seconds() / 86400.0
+                    stale = age > float(PROP_NEWS_STALE_DAYS)
+                except ValueError:
+                    stale = True
+            self._stale = bool(stub or stale)
             events = data.get("events", data if isinstance(data, list) else [])
             parsed: list[dict[str, Any]] = []
             for ev in events:
@@ -135,8 +151,13 @@ class PropNewsGate:
         ph = str(phase or self.phase).strip().lower()
         if ph != "funded":
             return True, [], f"prop_news: allow phase={ph}"
-
         self._ensure_loaded()
+        if self._stale:
+            return (
+                False,
+                ["prop_news_calendar_stale"],
+                "prop_news: VETO calendar stale/stub — refresh before funded",
+            )
         if self._load_error and not self._events:
             # Fail-closed on funded when calendar missing — avoid silent haircut.
             return (

@@ -33,6 +33,14 @@ class CandidateQualityScorer:
             **self.DEFAULT_WEIGHTS,
             **(params.get("scoring", {}).get("weights") or {}),
         }
+        strat_name = candidate.strategy_name
+        strat_cfg = (params.get("strategies") or {}).get(strat_name) or {}
+        scoped = params.get("strategy") or {}
+        extra = (strat_cfg.get("scoring") or {}).get("weights") or (
+            (scoped.get("scoring") or {}).get("weights") if isinstance(scoped, dict) else None
+        )
+        if extra:
+            weights = {**weights, **extra}
         components = dict(candidate.score_components)
         components["timeframe_alignment"] = float(alignment_score)
 

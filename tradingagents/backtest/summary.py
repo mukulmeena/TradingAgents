@@ -288,6 +288,15 @@ def export_trades(
         "gate_results",
         "veto_reasons",
         "source",
+        "setup_id",
+        "family",
+        "sweep_kind",
+        "sweep_pool_id",
+        "sweep_pool_tag",
+        "target_kind",
+        "target_policy",
+        "geometry_ready",
+        "geometry_fail_reason",
     ]
     front = [c for c in preferred if c in df.columns]
     rest = [c for c in df.columns if c not in front]

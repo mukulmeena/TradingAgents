@@ -53,15 +53,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--from", dest="src", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--check", action="store_true", help="Fail if calendar is stale/stub")
+    parser.add_argument("--stale-days", type=float, default=7.0)
     args = parser.parse_args(argv)
 
     existing: list = []
+    data: dict = {}
     if args.out.exists():
         try:
             data = json.loads(args.out.read_text(encoding="utf-8"))
             existing = list(data.get("events") or [])
         except Exception as exc:  # noqa: BLE001
             print(f"WARN: could not read existing calendar: {exc}", file=sys.stderr)
+
+    if args.check:
+        updated = str(data.get("updated_at") or "")
+        source = str(data.get("source") or "")
+        stub = "stub" in source.lower() or "example" in source.lower()
+        stale = True
+        if updated:
+            try:
+                ts = datetime.fromisoformat(updated.replace("Z", "+00:00"))
+                age = (datetime.now(timezone.utc) - ts.astimezone(timezone.utc)).total_seconds() / 86400.0
+                stale = age > float(args.stale_days)
+            except ValueError:
+                stale = True
+        print(f"events={len(existing)} source={source!r} updated_at={updated} stub={stub} stale={stale}")
+        if stub or stale or not existing:
+            print("FAIL: refresh via --from MCP/export before funded phase", file=sys.stderr)
+            return 1
+        print("PASS")
+        return 0
 
     incoming: list = []
     if args.src is not None:

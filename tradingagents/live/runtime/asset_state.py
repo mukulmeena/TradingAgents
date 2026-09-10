@@ -10,6 +10,7 @@ from typing import Any
 import pandas as pd
 
 from tradingagents.quant.market_context.cache import MarketContextCache
+from tradingagents.quant.structure.types import StructureSnapshot
 from tradingagents.quant.types import FeatureSnapshot, MarketContext, Timeframe, TradeCandidate
 
 
@@ -89,6 +90,12 @@ class AssetRuntime:
         self.features: dict[Timeframe, FeatureSnapshot] = {}
         self.bars_5m: pd.DataFrame | None = None
         self.last_candle_times: dict[str, str] = {}
+        # 15m structure detectors — not written into HTF MarketContext cache
+        self.structure: StructureSnapshot | None = None
+        self.setup_state: Any = None
+        self.setup_book: Any = None
+        self.ls_structure: Any = None
+        self.ls_m5_max: int = 800
 
         self.positions: list[OpenPosition] = []
         self.journal = TradeJournal(self.asset)

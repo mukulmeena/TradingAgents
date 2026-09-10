@@ -33,6 +33,7 @@ ALLOWED_STRATEGIES = {
     "trend_pullback",
     "range_mean_reversion",
     "volatility_expansion",
+    "liquidity_sweep",
     "*",
     "ANY",
 }

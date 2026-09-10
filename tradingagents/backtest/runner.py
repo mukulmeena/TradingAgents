@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,6 +55,100 @@ logger = logging.getLogger(__name__)
 SEED_PLAYBOOK = Path(__file__).resolve().parent / "seed_playbook.json"
 DEFAULT_WARMUP = 250
 DEFAULT_LOOKBACK = 800  # rolling window size for feature computation
+
+_STRATEGY_ALIASES: dict[str, str] = {
+    "tp": "trend_pullback",
+    "trend_pullback": "trend_pullback",
+    "ls": "liquidity_sweep",
+    "liquidity_sweep": "liquidity_sweep",
+    "mr": "range_mean_reversion",
+    "range_mean_reversion": "range_mean_reversion",
+    "bo": "breakout",
+    "breakout": "breakout",
+    "ve": "volatility_expansion",
+    "volatility_expansion": "volatility_expansion",
+}
+
+
+def parse_enable_strategies(raw: str | None) -> list[str] | None:
+    if raw is None or not str(raw).strip():
+        return None
+    out: list[str] = []
+    for part in str(raw).replace(" ", "").split(","):
+        if not part:
+            continue
+        key = part.lower()
+        name = _STRATEGY_ALIASES.get(key)
+        if name is None:
+            raise ValueError(
+                f"Unknown strategy {part!r}. Use tp,ls,mr,bo,ve "
+                f"or full names ({', '.join(sorted(set(_STRATEGY_ALIASES.values())))})"
+            )
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def _code_revision() -> str:
+    try:
+        root = Path(__file__).resolve().parents[1]
+        return (
+            subprocess.check_output(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(root),
+                timeout=8,
+            )
+            .decode()
+            .strip()
+        )
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def _bars_fingerprint(df: pd.DataFrame) -> str:
+    h = hashlib.sha256()
+    h.update(str(len(df)).encode())
+    if df is None or df.empty:
+        return h.hexdigest()[:16]
+    h.update(str(df["Date"].iloc[0]).encode())
+    h.update(str(df["Date"].iloc[-1]).encode())
+    tail = df["Close"].astype(float).tail(20)
+    h.update(",".join(f"{x:.6f}" for x in tail.tolist()).encode())
+    return h.hexdigest()[:16]
+
+
+def _resolved_params_manifest(
+    manager: Any, symbol_pairs: list[tuple[str, str]]
+) -> dict[str, Any]:
+    out: dict[str, Any] = {"profile": getattr(manager, "profile", None)}
+    for ticker, asset_class in symbol_pairs:
+        sym = ticker.strip().upper().replace("/", "-")
+        try:
+            params = manager.load(asset_class, symbol=sym)
+        except Exception:  # noqa: BLE001
+            continue
+        strats = params.get("strategies") or {}
+        out[sym] = {
+            "asset_class": asset_class,
+            "quant_profile": params.get("quant_profile"),
+            "risk": params.get("risk"),
+            "scoring_reject_below": (params.get("scoring") or {}).get("reject_below"),
+            "strategies": {
+                name: {
+                    "enabled": bool((cfg or {}).get("enabled", True)),
+                    "reject_below": (cfg or {}).get("reject_below"),
+                    "require_htf_ltf_aligned": (cfg or {}).get("require_htf_ltf_aligned"),
+                    "require_ltf_aligned": (cfg or {}).get("require_ltf_aligned"),
+                    "require_structural_aligned": (cfg or {}).get("require_structural_aligned"),
+                    "family_mode": (cfg or {}).get("family_mode"),
+                    "target_policy": (cfg or {}).get("target_policy"),
+                    "require_geometry_ready": (cfg or {}).get("require_geometry_ready"),
+                }
+                for name, cfg in strats.items()
+                if isinstance(cfg, dict)
+            },
+        }
+    return out
 
 
 def _detect_asset_class(ticker: str) -> str:
@@ -120,6 +216,9 @@ class BacktestRunner:
         max_portfolio_heat_pct: float = MAX_PORTFOLIO_HEAT_PCT,
         prop_mode: bool = False,
         bt_ohlc: bool = False,
+        prefer_mt5: bool | None = None,
+        enable_strategies: list[str] | None = None,
+        quant_profile: str | None = None,
     ) -> None:
         self.months = float(months)
         self.days = max(1, int(round(self.months * 30.4375)))
@@ -132,6 +231,12 @@ class BacktestRunner:
         self.seed_playbook = Path(seed_playbook) if seed_playbook else SEED_PLAYBOOK
         self.prop_mode = bool(prop_mode)
         self.bt_ohlc = bool(bt_ohlc)
+        self.prefer_mt5 = prefer_mt5
+        self.enable_strategies = (
+            list(enable_strategies) if enable_strategies is not None else None
+        )
+        self.quant_profile = (quant_profile or "").strip() or None
+        self._data_fingerprint: dict[str, Any] = {}
         if self.prop_mode and float(equity_usd) == float(EQUITY_USD):
             equity_usd = float(PROP_ACCOUNT_SIZE)
         self.starting_equity = float(equity_usd)
@@ -199,6 +304,7 @@ class BacktestRunner:
                 continue
             rt = AssetRuntime(sym, asset_class=asset_class)
             rt.journal.persist = False  # journals stay in memory unless we opt in
+            rt.ls_m5_max = int(self.lookback)
             runtimes[sym] = rt
             cursors[sym] = self.warmup
 
@@ -234,8 +340,15 @@ class BacktestRunner:
                 f"profile={self.exchange_profile}"
             )
 
+        from tradingagents.quant.parameters.manager import ParameterManager
+
+        params_mgr = ParameterManager(
+            enable_strategies=self.enable_strategies,
+            profile=self.quant_profile,
+        )
         signal_svc = SignalGenerationService(
             assets,
+            params=params_mgr,
             ledger=ledger,
             shadow_tracker=shadow,
             memory_gate=gate,
@@ -254,6 +367,7 @@ class BacktestRunner:
             max_portfolio_heat_pct=self.max_portfolio_heat_pct,
             prop_risk_gate=prop_gate,
             soak_log_enabled=False,
+            occurrence_log_path=self.run_dir / "ls_occurrences.jsonl",
         )
         position_svc = PositionManagementService(
             assets,
@@ -308,7 +422,9 @@ class BacktestRunner:
             f"  heat: max_concurrent={self.max_concurrent_positions} "
             f"max_heat={self.max_portfolio_heat_pct:.0%}\n"
             f"  costs: {self.fee_model.name} taker={self.fee_model.taker_bps}bps "
-            f"slippage={self.fee_model.slippage_bps}bps"
+            f"slippage={self.fee_model.slippage_bps}bps\n"
+            f"  strategies: "
+            f"{self.enable_strategies if self.enable_strategies is not None else 'yaml'}"
         )
 
         for ts, sym, i in events:
@@ -438,9 +554,28 @@ class BacktestRunner:
             "exchange_profile": self.fee_model.name,
             "fee_taker_bps": self.fee_model.taker_bps,
             "slippage_bps": self.fee_model.slippage_bps,
+            "lookback": self.lookback,
+            "warmup": self.warmup,
+            "bt_ohlc": bool(self.bt_ohlc),
+            "prefer_mt5": self.prefer_mt5,
             "meta_model": str(self.meta_model_path) if self.meta_model_path else None,
             "pwin_enforce": self.pwin_enforce,
             "pwin_threshold": self.pwin_threshold,
+            "enable_strategies": self.enable_strategies,
+            "quant_profile": self.quant_profile,
+            "code_revision": _code_revision(),
+            "data_fingerprint": getattr(self, "_data_fingerprint", {}),
+            "resolved_params": _resolved_params_manifest(
+                params_mgr, self.symbol_pairs
+            ),
+            "execution_assumptions": {
+                "exchange_profile": self.fee_model.name,
+                "fee_taker_bps": self.fee_model.taker_bps,
+                "slippage_bps": self.fee_model.slippage_bps,
+                "bt_ohlc": bool(self.bt_ohlc),
+                "breakeven_mfe_r": 0.5,
+                "trail_activate_mfe_r": 1.25,
+            },
         }
         (self.run_dir / "run_config.json").write_text(
             json.dumps(meta, indent=2, default=str), encoding="utf-8"
@@ -502,12 +637,24 @@ class BacktestRunner:
         for ticker, _ in self.symbol_pairs:
             sym = _runtime_symbol(ticker)
             print(f"  loading {ticker} ({self.days}d)...")
-            df = fetch_klines_5m(ticker, days=self.days, cache_dir=cache)
+            df = fetch_klines_5m(
+                ticker,
+                days=self.days,
+                cache_dir=cache,
+                prefer_mt5=self.prefer_mt5,
+            )
             print(f"    -> {sym}: {len(df)} bars")
             if len(df) < self.warmup + 50:
                 print(f"    SKIP {sym}: insufficient history")
                 continue
             out[sym] = df
+            self._data_fingerprint = getattr(self, "_data_fingerprint", {})
+            self._data_fingerprint[sym] = {
+                "n_bars": int(len(df)),
+                "hash": _bars_fingerprint(df),
+                "first": str(df["Date"].iloc[0]),
+                "last": str(df["Date"].iloc[-1]),
+            }
         return out
 
     def _run_reflection(

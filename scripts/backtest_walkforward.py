@@ -23,7 +23,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tradingagents.backtest.runner import BacktestRunner  # noqa: E402
+from tradingagents.backtest.runner import (  # noqa: E402
+    BacktestRunner,
+    DEFAULT_LOOKBACK,
+    parse_enable_strategies,
+)
 from tradingagents.live.config import (  # noqa: E402
     BACKTEST_ROOT,
     BASE_RISK_PCT,
@@ -69,6 +73,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run reflection every N UTC days (default 1 = like live nightly)",
     )
     p.add_argument("--run-id", help="Sandbox folder name under backtest/")
+    p.add_argument(
+        "--lookback",
+        type=int,
+        default=None,
+        help="Rolling 5m window for features/structure (default: runner 800; LS research uses 2880)",
+    )
     p.add_argument(
         "--out-dir",
         type=Path,
@@ -150,6 +160,31 @@ def build_parser() -> argparse.ArgumentParser:
             "Collapses prop TP+MR PF vs close-only — not for floor runs."
         ),
     )
+    p.add_argument(
+        "--no-mt5-history",
+        action="store_true",
+        help=(
+            "Skip native MT5 cache (FN M5 is ~6m). Use Binance/PAXG 5m for "
+            "XAUUSD 12m research. Does not change PROP_PREFER_MT5_HISTORY."
+        ),
+    )
+    p.add_argument(
+        "--strategies",
+        default=None,
+        help=(
+            "Comma-separated strategies to enable (others off). "
+            "Aliases: tp, ls, mr, bo, ve. Default: YAML as written."
+        ),
+    )
+    p.add_argument(
+        "--profile",
+        default=None,
+        help=(
+            "Quant profile overlay under quant/config/profiles/ "
+            "(fundednext_tp_mr, ls_research, fundednext_tp_mr_ltf). "
+            "Required to reproduce a sleeve without editing XAUUSD.yaml."
+        ),
+    )
     p.add_argument("--provider", help="LLM provider override")
     p.add_argument("--model", help="LLM model override")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -178,12 +213,27 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    if args.prop_mode and not args.profile:
+        print(
+            "ERROR: --prop-mode requires --profile "
+            "(fundednext_tp_mr | ls_research | fundednext_tp_mr_ltf). "
+            "Do not edit XAUUSD.yaml for sleeves.",
+            file=sys.stderr,
+        )
+        return 2
+
     equity = float(args.equity) if args.equity is not None else EQUITY_USD
     if args.prop_mode and args.equity is None:
         equity = float(PROP_ACCOUNT_SIZE)
     if args.prop_mode and args.exchange_profile == "binance":
         # Default research friction for prop when caller left binance default.
         args.exchange_profile = "mt5-cfd"
+
+    try:
+        enable_strategies = parse_enable_strategies(args.strategies)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     # Guard: refuse out-dir that points at live ledger/playbook
     if args.out_dir is not None:
@@ -214,6 +264,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir,
         run_id=args.run_id,
         seed_playbook=args.seed_playbook,
+        lookback=int(args.lookback) if args.lookback is not None else DEFAULT_LOOKBACK,
         llm_provider=args.provider,
         llm_model=args.model,
         equity_usd=equity,
@@ -237,6 +288,9 @@ def main(argv: list[str] | None = None) -> int:
         ),
         prop_mode=bool(args.prop_mode),
         bt_ohlc=bool(args.bt_ohlc),
+        prefer_mt5=False if args.no_mt5_history else None,
+        enable_strategies=enable_strategies,
+        quant_profile=args.profile,
     )
     try:
         result = runner.run()

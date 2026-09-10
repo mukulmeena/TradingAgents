@@ -31,13 +31,15 @@ logger = logging.getLogger(__name__)
 DEFAULT_MT5_POLL_SECONDS = 20.0
 
 
+from tradingagents.quant.time_contract import series_to_naive_utc, to_naive_utc
+
+
 def _normalize_dates_naive_utc(bars: pd.DataFrame) -> pd.DataFrame:
-    """Match Binance feed: Date is timezone-naive UTC."""
+    """UTC-aware parse then naive UTC storage (OHLCV contract)."""
     if bars.empty or "Date" not in bars.columns:
         return bars
     out = bars.copy()
-    dates = pd.to_datetime(out["Date"], utc=True)
-    out["Date"] = dates.dt.tz_localize(None)
+    out["Date"] = series_to_naive_utc(out["Date"])
     return out
 
 
@@ -46,10 +48,10 @@ def drop_incomplete_m5(bars: pd.DataFrame) -> pd.DataFrame:
     if bars is None or bars.empty:
         return bars
     df = bars.sort_values("Date").reset_index(drop=True)
-    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
-    last = pd.to_datetime(df["Date"].iloc[-1])
-    if getattr(last, "tzinfo", None) is not None:
-        last = last.tz_convert("UTC").tz_localize(None)
+    now = to_naive_utc(pd.Timestamp.now(tz="UTC"))
+    last = to_naive_utc(df["Date"].iloc[-1])
+    if last is None or now is None:
+        return df
     if last + pd.Timedelta(minutes=5) > now:
         return df.iloc[:-1].reset_index(drop=True)
     return df

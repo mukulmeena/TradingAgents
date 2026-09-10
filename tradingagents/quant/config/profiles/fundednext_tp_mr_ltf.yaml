@@ -1,0 +1,31 @@
+# TP2 experiment overlay — same TP+MR sleeve with 15m=5m only (no 1h veto).
+# Do not freeze this as the challenge candidate unless last-6m OOS improves
+# AND the short component is not deleted. Default freeze remains fundednext_tp_mr.
+
+profile: fundednext_tp_mr_ltf
+asset_class: gold
+
+scoring:
+  reject_below: 63
+
+risk:
+  min_risk_reward: 1.6
+  atr_stop_multiplier: 2.5
+  atr_target_multiplier: 4.0
+
+strategies:
+  trend_pullback:
+    enabled: true
+    require_htf_ltf_aligned: false
+    require_ltf_aligned: true
+  range_mean_reversion:
+    enabled: true
+    reject_below: 55
+    atr_stop_multiplier: 1.0
+    use_bollinger_extreme: true
+  breakout:
+    enabled: false
+  volatility_expansion:
+    enabled: false
+  liquidity_sweep:
+    enabled: false

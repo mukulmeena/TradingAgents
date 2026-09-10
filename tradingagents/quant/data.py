@@ -22,6 +22,7 @@ from tradingagents.dataflows.stockstats_utils import (
 )
 from tradingagents.dataflows.symbol_utils import NoMarketDataError, normalize_symbol
 from tradingagents.dataflows.utils import safe_ticker_component
+from tradingagents.quant.time_contract import iso_utc, series_to_naive_utc
 from tradingagents.quant.types import DERIVED_TIMEFRAMES, TF_MINUTES, Timeframe
 
 logger = logging.getLogger(__name__)
@@ -41,13 +42,8 @@ OHLCV_COLS = ("Open", "High", "Low", "Close", "Volume")
 
 
 def _to_naive_utc(series: pd.Series) -> pd.Series:
-    """Normalize timestamps to tz-naive UTC so comparisons with date cutoffs work.
-
-    yfinance 5m bars are often ``datetime64[s, UTC]``; cached CSVs may reload as
-    tz-aware or tz-naive. Mixing either with a naive cutoff raises TypeError.
-    """
-    parsed = pd.to_datetime(series, errors="coerce", utc=True)
-    return parsed.dt.tz_localize(None)
+    """Normalize timestamps to tz-naive UTC (UTC-aware parse, then strip tz)."""
+    return series_to_naive_utc(series)
 
 
 def _drop_incomplete_bar(
@@ -200,7 +196,7 @@ def load_mtf_ohlcv(
 def last_candle_time(df: pd.DataFrame) -> str | None:
     if df is None or df.empty or "Date" not in df.columns:
         return None
-    ts = pd.to_datetime(df["Date"].iloc[-1], errors="coerce")
+    ts = pd.to_datetime(df["Date"].iloc[-1], errors="coerce", utc=True)
     if pd.isna(ts):
         return None
-    return ts.isoformat()
+    return iso_utc(ts)

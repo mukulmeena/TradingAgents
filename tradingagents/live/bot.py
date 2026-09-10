@@ -148,6 +148,7 @@ def run_engine(
     universe_name: str | None = None,
     feed: str | None = None,
     max_concurrent: int | None = None,
+    quant_profile: str | None = None,
 ) -> TradingEngine | dict[str, Any]:
     """Start the event-driven TradingEngine (default live runtime).
 
@@ -170,6 +171,7 @@ def run_engine(
         "prop_mode": prop_mode,
         "feed": feed,
         "max_concurrent": max_concurrent,
+        "quant_profile": quant_profile,
     }
     if execution_mode:
         engine_kwargs["execution_mode"] = execution_mode
@@ -358,6 +360,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Max open positions (prop-mode default 2).",
     )
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help=(
+            "Quant profile overlay (fundednext_tp_mr, ls_research, "
+            "fundednext_tp_mr_ltf, fundednext_tp_mr_ls_geo). "
+            "Do not edit XAUUSD.yaml for sleeves."
+        ),
+    )
     return parser
 
 
@@ -375,6 +386,15 @@ def main(argv: list[str] | None = None) -> int:
     tickers = args.tickers or []
     enable_llm = bool(args.llm) and not bool(args.no_llm)
     prop_mode = bool(args.prop_mode)
+    if prop_mode and not args.profile:
+        print(
+            "ERROR: --prop-mode requires --profile "
+            "(fundednext_tp_mr | ls_research | fundednext_tp_mr_ltf | "
+            "fundednext_tp_mr_ls_geo). "
+            "Do not edit XAUUSD.yaml for sleeves.",
+            file=sys.stderr,
+        )
+        return 2
     try:
         if args.once:
             if len(tickers) != 1:
@@ -421,6 +441,7 @@ def main(argv: list[str] | None = None) -> int:
             universe_name=args.universe,
             feed=args.feed,
             max_concurrent=args.max_concurrent,
+            quant_profile=args.profile,
         )
         if args.poll_once and isinstance(result, dict):
             import json

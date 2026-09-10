@@ -351,6 +351,17 @@ class ExecutionService:
             "take_profit": intent.take_profit,
             "ticket": intent.ticket or None,
         }
+        raw = getattr(result, "raw", None) or {}
+        if isinstance(raw, dict):
+            for key in (
+                "requested_units",
+                "broker_lots",
+                "contract_size",
+                "post_round_risk",
+                "approved_risk",
+            ):
+                if key in raw:
+                    record[key] = raw[key]
         if intent.kind == "open" and result.ok and result.order_id:
             ticket = str(result.order_id)
             with self._tickets_lock:

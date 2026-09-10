@@ -1,46 +1,5 @@
-# Prop gold sleeve — FN MT5: TP + MR (locked PASS: bt-6m-prop-xau-tp-mr-r55-trail125-r1-fn).
-
-# MR reject_below 55 unlocks score-gated shadows; TP stays at scoring.reject_below 63.
-
-scoring:
-
-  reject_below: 63
-
-risk:
-
-  min_risk_reward: 1.6
-
-  atr_stop_multiplier: 2.5
-
-  atr_target_multiplier: 4.0
-
-strategies:
-
-  trend_pullback:
-
-    enabled: true
-
-  breakout:
-
-    enabled: false
-
-  volatility_expansion:
-
-    enabled: false
-
-  range_mean_reversion:
-
-    enabled: true
-
-    reject_below: 55
-
-    use_bollinger_extreme: true
-
-    atr_stop_multiplier: 1.0
-
-    touch_tolerance_atr: 0.15
-
-    # Gold-only. range__vol_normal MR lost vs floor (exec −$3.7k, shadow net −58R).
-    block_regimes:
-      - range__vol_normal
+# Symbol identity only. Strategy sleeves live in config/profiles/:
+#   fundednext_tp_mr.yaml  — locked TP+MR challenge
+#   ls_research.yaml        — LS research (not a challenge candidate)
+# Do not enable/disable strategies here.
 

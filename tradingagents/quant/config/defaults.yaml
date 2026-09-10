@@ -9,6 +9,23 @@ timeframes:
   entry_refinement: "5m"
   context: ["1d", "4h", "1h"]
 
+# LS detectors (Cycle 1). Not a strategy; thresholds only.
+structure:
+  timezone: "Europe/Athens"
+  confirm_timeframe: 15m
+  swing_n_15m: 2
+  swing_n_1h: 1
+  swing_n_5m: 2
+  swing_keep: 8
+  equal_atr: 0.15
+  poi_atr: 0.25
+  atr_period: 14
+  median_range_bars: 20
+  sessions:
+    asia: [0, 8]
+    london: [8, 16]
+    ny: [15, 22]
+
 indicators:
   ema_fast: 9
   ema_mid: 21
@@ -68,6 +85,8 @@ strategies:
     max_pullback_atr: 2.0
     require_4h_trend: false
     require_di_agreement: false
+    # 1h must match 15m and 5m (and the trade). 1d/4h are not in this gate.
+    require_htf_ltf_aligned: true
   breakout:
     enabled: true
     lookback: 20
@@ -83,3 +102,34 @@ strategies:
     # Gold sleeve sets use_bollinger_extreme + 1.0 ATR stop; crypto keeps S/R.
     atr_stop_multiplier: 1.0
     use_bollinger_extreme: false
+  liquidity_sweep:
+    enabled: false
+    expire_bars: 8
+    stop_buffer_atr: 0.1
+    require_bias_aligned: true
+    # LS: 15m=5m only. Do not reuse TP's 1h=15m=5m veto (anti-LS on gold).
+    require_htf_ltf_aligned: false
+    require_ltf_aligned: true
+    min_range_ratio: 0.0
+    min_body_ratio: 0.0
+    min_stop_bps: 0.0
+    use_edge_store: false
+    edge_min_n: 5
+    edge_min_exp: 0.0
+    family_mode: shadow
+    target_policy: nearest_internal
+    require_geometry_ready: false
+    confirm_timeframe: 15m
+    require_structural_aligned: false
+    max_setups_per_side: 1
+    scoring:
+      weights:
+        trend_quality: 0.0
+        ema_alignment: 0.0
+        adx_strength: 0.0
+        volume_confirmation: 0.0
+        volatility_quality: 0.15
+        setup_quality: 0.30
+        market_structure: 0.25
+        sr_alignment: 0.20
+        timeframe_alignment: 0.10

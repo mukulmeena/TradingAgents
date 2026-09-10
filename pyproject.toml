@@ -66,6 +66,7 @@ tradingagents = [
     "quant/config/*.yaml",
     "quant/config/assets/*.yaml",
     "quant/config/symbols/*.yaml",
+    "quant/config/profiles/*.yaml",
     "quant/config/versions/.gitkeep",
 ]
 

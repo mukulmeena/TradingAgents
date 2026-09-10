@@ -1,3 +1,5 @@
+# Asset-class defaults only. Challenge / LS sleeves live in config/profiles/.
+# Prop reproduction requires --profile fundednext_tp_mr (or ls_research).
 asset_class: gold
 indicators:
   ema_fast: 9
@@ -14,6 +16,7 @@ risk:
 strategies:
   trend_pullback:
     enabled: true
+    require_htf_ltf_aligned: true
   breakout:
     enabled: true
   volatility_expansion:

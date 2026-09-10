@@ -8,12 +8,19 @@ from typing import Any
 from tradingagents.quant.data import load_mtf_ohlcv
 from tradingagents.quant.entry_refinement import refine_entry_5m
 from tradingagents.quant.features.engine import FeatureEngine
-from tradingagents.quant.market_context.alignment import compute_alignment_score
+from tradingagents.quant.market_context.alignment import (
+    apply_alignment_gate,
+    compute_alignment_score,
+    compute_directional_alignment,
+    strategy_alignment_mode,
+)
 from tradingagents.quant.market_context.pipeline import MarketContextPipeline
 from tradingagents.quant.parameters.manager import ParameterManager
 from tradingagents.quant.scoring.engine import CandidateQualityScorer
 from tradingagents.quant.scoring.router import CandidateRouter
 from tradingagents.quant.strategies.engine import StrategyEngine
+from tradingagents.quant.structure.engine import StructureEngine
+from tradingagents.quant.structure.setup import SetupBook, advance_setup_book
 from tradingagents.quant.types import (
     QuantPipelineResult,
     RoutingTier,
@@ -40,6 +47,7 @@ class QuantPipeline:
             feature_engine=self.features
         )
         self.strategies = strategy_engine or StrategyEngine()
+        self.structure_engine = StructureEngine()
         self.scorer = scorer or CandidateQualityScorer()
         self.router = router or CandidateRouter()
 
@@ -51,13 +59,22 @@ class QuantPipeline:
         *,
         refine_entry: bool = True,
     ) -> QuantPipelineResult:
-        params = self.params.load(asset_class)
+        params = self.params.load(asset_class, symbol=symbol)
         frames = load_mtf_ohlcv(symbol, trade_date)
         features_by_tf = self.features.compute_mtf(frames, params)
 
         context = self.context_pipeline.build(
             symbol, frames, features_by_tf, params
         )
+        structure = self.structure_engine.build(frames, params)
+        if context is not None:
+            context = context.model_copy(deep=True)
+            extras = dict(context.extras or {})
+            extras["structure"] = structure.to_journal()
+            book, _ = advance_setup_book(SetupBook(), structure, params)
+            extras["setup"] = book.primary().to_dict()
+            extras["setups"] = book.to_dicts()
+            context.extras = extras
 
         features_15m = features_by_tf.get(Timeframe.M15)
         if features_15m is None or not features_15m.values:
@@ -111,7 +128,19 @@ class QuantPipeline:
             best.candidate_score, params, strategy=best.strategy_name
         )
         rejection = ""
-        if tier == RoutingTier.REJECT:
+        feat_5m = features_by_tf.get(Timeframe.M5)
+        if context is not None:
+            directional = compute_directional_alignment(
+                context, best, features_15m, feat_5m, params
+            )
+            align_reject = apply_alignment_gate(
+                directional,
+                strategy_alignment_mode(best.strategy_name, params),
+            )
+            if align_reject:
+                tier = RoutingTier.REJECT
+                rejection = align_reject
+        if tier == RoutingTier.REJECT and not rejection:
             scoring = params.get("scoring", {}) or {}
             strat_cfg = (
                 (params.get("strategies") or {}).get(best.strategy_name, {}) or {}

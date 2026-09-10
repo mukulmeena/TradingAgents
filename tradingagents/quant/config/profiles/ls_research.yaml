@@ -1,0 +1,77 @@
+# LS-only research sleeve. Not the FundedNext challenge candidate.
+# Select with --profile ls_research. Do not copy these flags into XAUUSD.yaml.
+# Rolling 5m lookback is CLI `--lookback` and now caps the structure engine too.
+# LS10 freeze=800. LS11 2880 is net-negative — do not freeze.
+# LS12: bias-failed internals are journalled (ls_internal_bias_shadow), not executed.
+# LS14: geometry_ready is shadow-only (external extension + later opposing M5 MSS).
+# LS15: family_mode=external_reversal (kind-based). Do not enforce geometry.
+# LS16: target_policy=nearest_internal retained vs first_external_min_rr
+#       (bt-ls16-nearest-internal-fn vs bt-ls15-family-fn).
+# LS17 HOLD: no LS session/regime fill gate. Cross-window (LS16 vs LS15) has no
+#       bucket both-half-negative with n>=10. London reverses. Do not copy
+#       PROP_XAU_BLOCK_REGIMES (trend_up__vol_high) onto LS — LS16 n=6 both-neg
+#       vs LS15 both-pos. Hours 1/8 Athens still apply (all XAU, including LS).
+# LS17-GEO RETAIN: require_geometry_ready vs bt-ls16-nearest-internal-fn
+#       (bt-ls17-geo-fn: n=60 PF 2.382 +0.387R, both halves +, prop PASS).
+# LS18 HOLD: lifecycle/exit study on bt-ls17-geo-fn. Runners (TP/TRAIL) carry
+#       the sleeve; never-reached 0.5R MFE is stop-out, not BE/trail.
+#       TIMEOUT n=4 (not both-half n>=10). Keep BE 0.5R, trail arm 1.25R,
+#       MAX_HOLD 96, expire_bars 8. No new 6m BT. Research entry filters
+#       closed. Challenge stays fundednext_tp_mr. Do not copy LS flags
+#       into XAUUSD.yaml.
+# Do not enable Edge Store. Do not retune BE / trail.
+
+profile: ls_research
+asset_class: gold
+
+scoring:
+  reject_below: 60
+  weights:
+    trend_quality: 0.0
+    ema_alignment: 0.0
+    adx_strength: 0.0
+    volume_confirmation: 0.0
+    volatility_quality: 0.15
+    setup_quality: 0.30
+    market_structure: 0.25
+    sr_alignment: 0.20
+    timeframe_alignment: 0.10
+
+risk:
+  min_risk_reward: 1.6
+  atr_stop_multiplier: 2.5
+  atr_target_multiplier: 4.0
+
+structure:
+  confirm_timeframe: 5m
+  swing_n_5m: 2
+
+strategies:
+  trend_pullback:
+    enabled: false
+  breakout:
+    enabled: false
+  volatility_expansion:
+    enabled: false
+  range_mean_reversion:
+    enabled: false
+  liquidity_sweep:
+    enabled: true
+    reject_below: 55
+    expire_bars: 8
+    stop_buffer_atr: 0.1
+    require_bias_aligned: true
+    require_htf_ltf_aligned: false
+    require_ltf_aligned: false
+    require_structural_aligned: true
+    family_mode: external_reversal
+    target_policy: nearest_internal
+    require_geometry_ready: true
+    confirm_timeframe: 5m
+    min_range_ratio: 0.0
+    min_body_ratio: 0.0
+    min_stop_bps: 15.0
+    use_edge_store: false
+    edge_min_n: 5
+    edge_min_exp: 0.0
+    max_setups_per_side: 1

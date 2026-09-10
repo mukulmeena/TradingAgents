@@ -63,7 +63,7 @@ def compute_directional_alignment(
     features_5m: FeatureSnapshot | None,
     params: dict[str, Any],
 ) -> dict[str, Any]:
-    """Log-only HTF/LTF directional diagnosis; does not change routing."""
+    """HTF/LTF directional diagnosis. Routing is unchanged unless the caller enforces it."""
     sign = _direction_sign(candidate.direction)
     directions = {
         "1d": _bias_direction(context.daily_bias),
@@ -94,15 +94,8 @@ def compute_directional_alignment(
         else 0.0
     )
 
-    htf_statuses = [statuses[tf] for tf in ("1d", "4h", "1h")]
-    htf_opposed = htf_statuses.count("opposed")
-    htf_aligned = htf_statuses.count("aligned")
-    if htf_opposed >= 2:
-        htf_sync = "opposed"
-    elif htf_aligned >= 2 and htf_opposed == 0:
-        htf_sync = "aligned"
-    else:
-        htf_sync = "mixed"
+    # Enforced HTF is 1h only. 1d/4h stay in status[] for journals.
+    htf_sync = statuses["1h"]
 
     ltf_statuses = [statuses[tf] for tf in ("15m", "5m")]
     if "opposed" in ltf_statuses:
@@ -112,15 +105,20 @@ def compute_directional_alignment(
     else:
         ltf_sync = "mixed"
 
-    if ltf_sync == "opposed":
-        recommendation = "VETO"
-    elif htf_sync == "aligned" and ltf_sync == "aligned":
+    if htf_sync == "aligned" and ltf_sync == "aligned":
         recommendation = "ALLOW"
     else:
-        recommendation = "SIZE_DOWN"
+        recommendation = "VETO"
+
+    structural_sync = "aligned"
+    if candidate.strategy_name == "liquidity_sweep":
+        mss_ok = float((candidate.supporting_features or {}).get("mss_confirmed") or 0.0) > 0.5
+        structural_sync = "aligned" if mss_ok else "opposed"
 
     return {
         "candidate_direction": candidate.direction.value,
+        "structural_sync": structural_sync,
+        "ema_ltf_would_veto": ltf_sync == "opposed",
         "directions": {
             timeframe: _direction_label(direction)
             for timeframe, direction in directions.items()
@@ -132,6 +130,76 @@ def compute_directional_alignment(
         "recommendation": recommendation,
         "enforced": False,
     }
+
+
+def directional_htf_ltf_aligned(alignment: dict[str, Any]) -> bool:
+    """True when 1h and both LTF frames (15m, 5m) match the candidate."""
+    return (
+        str(alignment.get("htf_sync") or "") == "aligned"
+        and str(alignment.get("ltf_sync") or "") == "aligned"
+    )
+
+
+def directional_ltf_aligned(alignment: dict[str, Any]) -> bool:
+    """True when 15m and 5m both match the candidate. 1h is not required."""
+    return str(alignment.get("ltf_sync") or "") == "aligned"
+
+
+def strategy_alignment_mode(strategy_name: str, params: dict[str, Any]) -> str:
+    """Execution gate: ``htf_ltf`` (TP), ``structural`` (LS), ``ltf``, or empty.
+
+    ``require_htf_ltf_aligned`` wins if both HTF and LTF flags are set so TP
+    cannot silently drop to LTF-only. LS structural confirmation (LS6) wins
+    over EMA LTF when ``require_structural_aligned`` is set.
+    """
+    strat = (params.get("strategies") or {}).get(strategy_name) or {}
+    if bool(strat.get("require_htf_ltf_aligned", False)):
+        return "htf_ltf"
+    if bool(strat.get("require_structural_aligned", False)):
+        return "structural"
+    if bool(strat.get("require_ltf_aligned", False)):
+        return "ltf"
+    return ""
+
+
+def strategy_requires_htf_ltf(strategy_name: str, params: dict[str, Any]) -> bool:
+    """True when the strategy uses the strict 1h=15m=5m execution gate."""
+    return strategy_alignment_mode(strategy_name, params) == "htf_ltf"
+
+
+def apply_alignment_gate(alignment: dict[str, Any], mode: str) -> str:
+    """Set ``enforced`` / ``recommendation``; return reject reason or ``""``."""
+    alignment["gate_mode"] = mode or "none"
+    alignment["enforced"] = bool(mode)
+    if mode == "htf_ltf":
+        ok = directional_htf_ltf_aligned(alignment)
+        alignment["recommendation"] = "ALLOW" if ok else "VETO"
+        if ok:
+            return ""
+        st = alignment.get("status") or {}
+        return (
+            f"h1_ltf_sync:1h={st.get('1h', alignment.get('htf_sync'))}"
+            f"/15m={st.get('15m', '?')}/5m={st.get('5m', '?')}"
+        )
+    if mode == "structural":
+        ema_ok = directional_ltf_aligned(alignment)
+        alignment["ema_ltf_shadow"] = "aligned" if ema_ok else "opposed"
+        alignment["ema_ltf_would_veto"] = not ema_ok
+        structural_ok = str(alignment.get("structural_sync") or "aligned") == "aligned"
+        alignment["recommendation"] = "ALLOW" if structural_ok else "VETO"
+        if structural_ok:
+            return ""
+        return "ls_structural:mss_not_confirmed"
+    if mode == "ltf":
+        ok = directional_ltf_aligned(alignment)
+        alignment["recommendation"] = "ALLOW" if ok else "VETO"
+        if ok:
+            return ""
+        st = alignment.get("status") or {}
+        return (
+            f"ltf_sync:15m={st.get('15m', '?')}/5m={st.get('5m', '?')}"
+        )
+    return ""
 
 
 def compute_alignment_score(

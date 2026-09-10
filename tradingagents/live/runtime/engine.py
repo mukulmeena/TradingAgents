@@ -109,6 +109,7 @@ class TradingEngine:
         prop_mode: bool | None = None,
         feed: str | None = None,
         max_concurrent: int | None = None,
+        quant_profile: str | None = None,
     ):
         """
         Parameters
@@ -149,7 +150,12 @@ class TradingEngine:
         self.feed = "mt5" if use_mt5_feed else "binance"
 
         self.bus = EventBus()
-        self.params = ParameterManager(self.config.get("quant_config_dir"))
+        profile = quant_profile or self.config.get("quant_profile")
+        self.params = ParameterManager(
+            self.config.get("quant_config_dir"),
+            profile=profile,
+        )
+        console(f"Quant profile={profile or 'none'}")
         self.assets: dict[str, AssetRuntime] = {}
 
         specs = self._resolve_specs(

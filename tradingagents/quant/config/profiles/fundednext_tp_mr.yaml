@@ -1,0 +1,31 @@
+# Locked FundedNext Stellar 2-Step XAUUSD sleeve (TP+MR).
+# Authority: bt-6m-prop-xau-tp-mr-r55-trail125-r1-fn
+# BE 0.5R and trail arm 1.25R live in live/config.py — do not retune here.
+
+profile: fundednext_tp_mr
+asset_class: gold
+
+scoring:
+  reject_below: 63
+
+risk:
+  min_risk_reward: 1.6
+  atr_stop_multiplier: 2.5
+  atr_target_multiplier: 4.0
+
+strategies:
+  trend_pullback:
+    enabled: true
+    require_htf_ltf_aligned: true
+    require_ltf_aligned: false
+  range_mean_reversion:
+    enabled: true
+    reject_below: 55
+    atr_stop_multiplier: 1.0
+    use_bollinger_extreme: true
+  breakout:
+    enabled: false
+  volatility_expansion:
+    enabled: false
+  liquidity_sweep:
+    enabled: false

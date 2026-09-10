@@ -79,6 +79,45 @@ class PositionManagementService:
         gate = self.prop_risk_gate
         return gate is not None and bool(getattr(gate, "enabled", False))
 
+    def _bar_close(self, runtime: AssetRuntime) -> float | None:
+        bars = getattr(runtime, "bars_5m", None)
+        if bars is None or getattr(bars, "empty", True):
+            return None
+        try:
+            if "Close" in bars.columns:
+                return float(bars["Close"].iloc[-1])
+            return float(bars["close"].iloc[-1])
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _prop_mark_breach(self, as_of: Any | None) -> bool:
+        gate = self.prop_risk_gate
+        if gate is None or not bool(getattr(gate, "enabled", False)):
+            return False
+        marks: dict[str, float] = {}
+        for key, rt in self.assets.items():
+            px = self._bar_close(rt)
+            if px is not None:
+                marks[str(key).upper()] = px
+        equity = float(getattr(self.equity_account, "equity_usd", 0.0) or 0.0)
+        opens: list[Any] = []
+        for rt in self.assets.values():
+            opens.extend(list(rt.positions))
+        try:
+            result = gate.mark_equity_breach(
+                equity_usd=equity,
+                open_positions=opens,
+                mark_prices=marks,
+                when=as_of,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("prop mark-equity check failed")
+            return False
+        if result.action == "veto":
+            console(f"PROP MARK BREACH {result.summary}")
+            return True
+        return False
+
     def _trail_activate_mfe(self) -> float:
         if self._prop_exits_active():
             return float(PROP_TRAIL_ACTIVATE_MFE_R)
@@ -188,6 +227,7 @@ class PositionManagementService:
                 return closed_events
 
             weekend_flat = self._weekend_flat_active(as_of)
+            prop_equity_flat = self._prop_mark_breach(as_of)
 
             params = self.params.load(runtime.asset_class, symbol=runtime.asset)
             atr = 0.0
@@ -225,6 +265,9 @@ class PositionManagementService:
                 if weekend_flat:
                     pnl = ((price - pos.entry) if long else (pos.entry - price)) * pos.size
                     action = ("weekend_flat", float(price), float(pnl))
+                elif prop_equity_flat:
+                    pnl = ((price - pos.entry) if long else (pos.entry - price)) * pos.size
+                    action = ("prop_equity_flat", float(price), float(pnl))
                 elif broker_gone:
                     pnl = ((price - pos.entry) if long else (pos.entry - price)) * pos.size
                     action = ("broker_ghost_flat", float(price), float(pnl))
@@ -481,6 +524,7 @@ class PositionManagementService:
             "time_exit": "TIMEOUT",
             "partial_exit": "PARTIAL",
             "weekend_flat": "WEEKEND_FLAT",
+            "prop_equity_flat": "PROP_EQUITY",
             "broker_ghost_flat": "BROKER_FLAT",
         }
         outcome = outcome_map.get(kind, kind.upper())
@@ -489,11 +533,9 @@ class PositionManagementService:
                 outcome = "TRAIL"
             if not long and exit_price < pos.stop_loss:
                 outcome = "TRAIL"
-        exit_ts = (
-            as_of.isoformat()
-            if as_of is not None and hasattr(as_of, "isoformat")
-            else utc_now_iso()
-        )
+        from tradingagents.quant.time_contract import iso_utc
+
+        exit_ts = iso_utc(as_of) if as_of is not None else utc_now_iso()
         try:
             self.ledger.update_outcome(
                 str(signal_id),

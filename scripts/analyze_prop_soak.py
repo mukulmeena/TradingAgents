@@ -267,6 +267,41 @@ def _naked_flags(rows: list[dict]) -> list[str]:
     return flags
 
 
+def _holding_integrity(ledger_dir: Path) -> dict[str, Any]:
+    """FAIL when any resolved trade has exit before entry (G1)."""
+    from tradingagents.quant.time_contract import holding_seconds
+
+    frames = _load_prop_ledger_frames(ledger_dir)
+    negative: list[dict[str, Any]] = []
+    checked = 0
+    for r in frames:
+        if str(r.get("decision") or "").upper() != "EXECUTED":
+            continue
+        entry = r.get("ts") or r.get("entry_ts")
+        exit_ts = r.get("exit_ts")
+        if not exit_ts:
+            continue
+        checked += 1
+        secs = holding_seconds(entry, exit_ts)
+        if secs is None:
+            continue
+        if secs < 0:
+            negative.append(
+                {
+                    "signal_id": str(r.get("signal_id") or ""),
+                    "entry_ts": str(entry),
+                    "exit_ts": str(exit_ts),
+                    "holding_seconds": round(secs, 3),
+                }
+            )
+    return {
+        "checked": checked,
+        "negative_n": len(negative),
+        "negative": negative[:20],
+        "pass": len(negative) == 0,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="P6 prop soak progress")
     parser.add_argument(
@@ -332,6 +367,11 @@ def main(argv: list[str] | None = None) -> int:
     summary["live_root"] = str(LIVE_ROOT)
     pnl_block = _equity_and_pnl(Path(args.ledger_dir), since_day=since)
     summary["pnl"] = pnl_block
+    hold = _holding_integrity(Path(args.ledger_dir))
+    summary["holding_integrity"] = hold
+    if not hold["pass"]:
+        summary["pass"] = False
+        summary["criterion_4"] = "FAIL_negative_hold"
 
     if args.json:
         print(json.dumps(summary, indent=2, default=str))
@@ -382,7 +422,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
         if summary["naked_flags"]:
             print(f"FLAGS: {summary['naked_flags']}")
-        print(f"RESULT: {'PASS' if summary['pass'] else 'IN_PROGRESS'}")
+        hold = summary.get("holding_integrity") or {}
+        print("--- holding integrity ---")
+        print(
+            f"checked={hold.get('checked')} negative={hold.get('negative_n')} "
+            f"pass={hold.get('pass')}"
+        )
+        if hold.get("negative"):
+            for row in hold["negative"][:5]:
+                print(
+                    f"  NEG {row.get('signal_id')} "
+                    f"entry={row.get('entry_ts')} exit={row.get('exit_ts')} "
+                    f"secs={row.get('holding_seconds')}"
+                )
+        print(f"RESULT: {'PASS' if summary['pass'] else 'IN_PROGRESS/FAIL'}")
 
     if not rows and not args.soak_log.exists():
         return 2

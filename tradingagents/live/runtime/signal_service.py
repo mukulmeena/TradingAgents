@@ -12,6 +12,7 @@ from tradingagents.ledger.schema import (
     allocation_size,
     build_ledger_row,
     effective_risk_dollars,
+    freeze_features,
     risk_to_stop_size,
     side_from_direction,
 )
@@ -49,8 +50,10 @@ from tradingagents.quant.data import aggregate_ohlcv
 from tradingagents.quant.entry_refinement import refine_entry_5m
 from tradingagents.quant.features.engine import FeatureEngine
 from tradingagents.quant.market_context.alignment import (
+    apply_alignment_gate,
     compute_alignment_score,
     compute_directional_alignment,
+    strategy_alignment_mode,
 )
 from tradingagents.quant.parameters.manager import ParameterManager
 from tradingagents.quant.pipeline import build_agent_context_payload
@@ -58,6 +61,18 @@ from tradingagents.quant.regime.detector import RegimeDetector
 from tradingagents.quant.scoring.engine import CandidateQualityScorer
 from tradingagents.quant.scoring.router import CandidateRouter
 from tradingagents.quant.strategies.engine import StrategyEngine
+from tradingagents.quant.structure.engine import StructureEngine
+from tradingagents.quant.structure.incremental import (
+    DEFAULT_M5_MAX,
+    IncrementalStructureEngine,
+)
+from tradingagents.quant.structure.liquidity import consume_pool
+from tradingagents.quant.structure.setup import (
+    SetupBook,
+    SetupState,
+    advance_setup_book,
+)
+from tradingagents.quant.time_contract import iso_utc
 from tradingagents.quant.types import (
     MarketContext,
     QuantPipelineResult,
@@ -109,11 +124,13 @@ class SignalGenerationService:
         max_portfolio_heat_pct: float = MAX_PORTFOLIO_HEAT_PCT,
         prop_risk_gate: Any | None = None,
         soak_log_enabled: bool = True,
+        occurrence_log_path: Any | None = None,
     ):
         self.assets = assets
         self.params = params or ParameterManager()
         self.features = feature_engine or FeatureEngine()
         self.strategies = strategy_engine or StrategyEngine()
+        self.structure_engine = StructureEngine()
         self.scorer = scorer or CandidateQualityScorer()
         self.router = router or CandidateRouter()
         self.llm_invoker = llm_invoker
@@ -155,6 +172,7 @@ class SignalGenerationService:
         self.prop_news_gate = None
         # Live P6 soak JSONL — must stay False in BacktestRunner
         self.soak_log_enabled = bool(soak_log_enabled)
+        self.occurrence_log_path = occurrence_log_path
         # LLM sticky veto: key → remaining 15m generate ticks
         self._llm_sticky: dict[str, int] = {}
         if self.prop_risk_gate is not None:
@@ -251,6 +269,59 @@ class SignalGenerationService:
         stop_bps = stop_dist / entry * 10_000.0
         return round_trip_bps / stop_bps
 
+    def _consume_ls_setup(
+        self,
+        runtime: AssetRuntime,
+        *,
+        structure: Any,
+        params: dict[str, Any],
+        reason: str = "consumed_executed",
+        direction: str = "",
+        pool_id: str = "",
+        sweep_kind: str = "",
+    ) -> None:
+        """Reset LS state only after a fill so cost/hour vetoes can retry in-zone."""
+        as_of = ""
+        if structure is not None:
+            as_of = str(getattr(structure, "as_of", "") or "")
+        idle = SetupState(as_of=as_of, last_reason=reason)
+        book = runtime.setup_book
+        prev_phase = ""
+        if book is not None:
+            side = str(direction or "")
+            if side == "Short":
+                prev_phase = book.short.phase
+                book.short = idle
+            else:
+                prev_phase = book.long.phase
+                book.long = idle
+            runtime.setup_state = book.primary()
+        else:
+            if runtime.setup_state is None:
+                return
+            if str(runtime.setup_state.phase or "") == "IDLE":
+                return
+            prev_phase = runtime.setup_state.phase
+            runtime.setup_state = idle
+        if runtime.ls_structure is not None and pool_id:
+            consume_pool(runtime.ls_structure.lifecycle, pool_id, kind=sweep_kind)
+        consumed = {
+            "event": "ls_setup",
+            "prev_phase": prev_phase,
+            **idle.to_dict(),
+        }
+        runtime.journal.append(consumed)
+        if self.occurrence_log_path is not None and structure is not None:
+            from tradingagents.quant.structure.research import append_ls_occurrences
+
+            append_ls_occurrences(
+                self.occurrence_log_path,
+                symbol=runtime.asset,
+                snap=structure,
+                events=[consumed],
+                params=params,
+            )
+
     def _prop_sizing_active(self) -> bool:
         gate = self.prop_risk_gate
         if gate is not None:
@@ -301,6 +372,7 @@ class SignalGenerationService:
         symbol: str,
         regime: str,
         when: Any | None,
+        strategy: str = "",
     ) -> list[str]:
         """Veto weak XAU hours/regimes under prop mode (v6 diagnosis)."""
         if not self._prop_sizing_active():
@@ -310,7 +382,12 @@ class SignalGenerationService:
             return []
         reasons: list[str] = []
         reg = str(regime or "").strip()
-        if reg in PROP_XAU_BLOCK_REGIMES:
+        # TP-era cluster. LS17 HOLD: LS16 trend_up__vol_high n=6 both-neg, LS15
+        # both-pos — do not apply to liquidity_sweep until LS both-half n>=10.
+        if (
+            str(strategy or "") != "liquidity_sweep"
+            and reg in PROP_XAU_BLOCK_REGIMES
+        ):
             reasons.append(f"prop_xau_regime:{reg}")
         hour = None
         if when is not None:
@@ -424,11 +501,21 @@ class SignalGenerationService:
         if self.ledger is None:
             return None
         try:
+            feat_payload = features
+            extra = candidate.supporting_features or {}
+            if extra:
+                base = freeze_features(features)
+                for key, raw in extra.items():
+                    try:
+                        base[str(key)] = float(raw)
+                    except (TypeError, ValueError):
+                        continue
+                feat_payload = base
             row = build_ledger_row(
                 symbol=runtime.asset,
                 candidate=candidate,
                 regime=regime,
-                features=features,
+                features=feat_payload,
                 decision=decision,
                 size=size,
                 veto_reasons=veto_reasons,
@@ -545,7 +632,10 @@ class SignalGenerationService:
         reasons.extend(self._prop_weekend_entry_reasons(when=when))
         reasons.extend(
             self._prop_xau_hygiene_reasons(
-                symbol=runtime.asset, regime=regime, when=when
+                symbol=runtime.asset,
+                regime=regime,
+                when=when,
+                strategy=candidate.strategy_name,
             )
         )
         if reasons:
@@ -571,7 +661,7 @@ class SignalGenerationService:
             if bars is None or getattr(bars, "empty", True):
                 continue
             try:
-                out[str(key).upper()] = float(bars["close"].iloc[-1])
+                out[str(key).upper()] = float(bars["Close"].iloc[-1])
             except Exception:  # noqa: BLE001
                 continue
         return out
@@ -690,11 +780,32 @@ class SignalGenerationService:
                 return None
 
             params = self.params.load(runtime.asset_class, symbol=runtime.asset)
+            if self._prop_sizing_active() and self.ledger_index is not None:
+                from tradingagents.live.config import (
+                    PROP_INACTIVITY_CRITICAL_DAYS,
+                    PROP_INACTIVITY_WARN_DAYS,
+                )
+                from tradingagents.live.runtime.prop_inactivity import inactivity_status
+
+                status = inactivity_status(
+                    self.ledger_index,
+                    now=as_of,
+                    warn_days=PROP_INACTIVITY_WARN_DAYS,
+                    critical_days=PROP_INACTIVITY_CRITICAL_DAYS,
+                )
+                if str(status.get("level") or "") in ("warning", "critical"):
+                    runtime.journal.append({"event": "prop_inactivity", **status})
+                    console(
+                        f"PROP INACTIVITY {status['level']} "
+                        f"days={status.get('days_since_last_trade')}"
+                    )
             bars_15m = aggregate_ohlcv(runtime.bars_5m, Timeframe.M15)
             features_15m = self.features.compute(bars_15m, Timeframe.M15, params)
             runtime.set_features(Timeframe.M15, features_15m)
             regime_tag = self.regime_detector.composite_tag(features_15m, params)
-            signal_ts = runtime.last_candle_times.get("15m", "")
+            signal_ts = iso_utc(runtime.last_candle_times.get("15m") or as_of) or str(
+                runtime.last_candle_times.get("15m") or ""
+            )
 
             context = runtime.get_context()
             if context is None:
@@ -709,7 +820,78 @@ class SignalGenerationService:
             if context is None:
                 context = MarketContext(asset=runtime.asset)
 
+            if runtime.ls_structure is None:
+                runtime.ls_structure = IncrementalStructureEngine(
+                    m5_max=int(getattr(runtime, "ls_m5_max", None) or DEFAULT_M5_MAX)
+                )
+                runtime.ls_structure.bootstrap_rows(runtime.bars_5m)
+            else:
+                tail = runtime.bars_5m.iloc[-8:]
+                for _, row in tail.iterrows():
+                    runtime.ls_structure.ingest_row(row)
+            structure = runtime.ls_structure.snapshot(params)
+            runtime.structure = structure
+            structure_payload = structure.to_journal()
+            if runtime.setup_book is None:
+                runtime.setup_book = SetupBook()
+            runtime.setup_book, setup_events = advance_setup_book(
+                runtime.setup_book, structure, params
+            )
+            runtime.setup_state = runtime.setup_book.primary()
+            for ev in setup_events:
+                if str(ev.get("phase") or "") == "SWEPT" and ev.get("sweep_pool_id"):
+                    consume_pool(
+                        runtime.ls_structure.lifecycle,
+                        str(ev.get("sweep_pool_id")),
+                        kind=str(ev.get("sweep_kind") or ""),
+                    )
+            tick_ctx = context.model_copy(deep=True)
+            extras = dict(tick_ctx.extras or {})
+            extras["structure"] = structure_payload
+            extras["setup"] = runtime.setup_state.to_dict()
+            extras["setups"] = runtime.setup_book.to_dicts()
+            tick_ctx.extras = extras
+            if runtime.journal.persist:
+                runtime.journal.append({"event": "structure_tick", **structure_payload})
+            for ev in setup_events:
+                runtime.journal.append(ev)
+            occ_events: list[dict[str, Any]] = []
+            if structure.sweep.swept or structure.sweep.candidates:
+                from tradingagents.quant.structure.research import sweep_scan_event
+
+                scan = sweep_scan_event(structure)
+                occ_events.append(scan)
+                if runtime.journal.persist:
+                    runtime.journal.append(scan)
+            occ_events.extend(setup_events)
+            if self.occurrence_log_path is not None and occ_events:
+                from tradingagents.quant.structure.research import append_ls_occurrences
+
+                append_ls_occurrences(
+                    self.occurrence_log_path,
+                    symbol=runtime.asset,
+                    snap=structure,
+                    events=occ_events,
+                    params=params,
+                )
+            context = tick_ctx
+
             raw_candidates = self.strategies.generate(features_15m, context, params)
+            ls_evals = list((context.extras or {}).get("ls_evals") or [])
+            if self.occurrence_log_path is not None and ls_evals:
+                from tradingagents.quant.structure.research import append_ls_occurrences
+
+                append_ls_occurrences(
+                    self.occurrence_log_path,
+                    symbol=runtime.asset,
+                    snap=structure,
+                    events=[
+                        {"event": "ls_eval", **ev}
+                        for ev in ls_evals
+                        if ev.get("reason") and ev.get("reason") != "not_retrace"
+                    ],
+                    params=params,
+                )
             # Regime-Gated MR v1: drop MR candidates in blocked regimes before scoring.
             def _regime_blocked(name: str) -> bool:
                 return strategy_regime_blocked(
@@ -775,18 +957,37 @@ class SignalGenerationService:
                 feat_5m,
                 params,
             )
+            align_mode = strategy_alignment_mode(best.strategy_name, params)
+            align_reject = apply_alignment_gate(directional_alignment, align_mode)
+            _sync_code = {
+                "aligned": 1.0,
+                "mixed": 0.0,
+                "neutral": 0.0,
+                "opposed": -1.0,
+            }
+            best.supporting_features["htf_sync_code"] = _sync_code.get(
+                str(directional_alignment.get("htf_sync") or ""), 0.0
+            )
+            best.supporting_features["ltf_sync_code"] = _sync_code.get(
+                str(directional_alignment.get("ltf_sync") or ""), 0.0
+            )
             runtime.journal.append(
                 {
                     "event": "deterministic_alignment",
                     **directional_alignment,
                 }
             )
+            mode_label = {
+                "htf_ltf": "enforced-1h-ltf",
+                "ltf": "enforced-ltf",
+                "structural": "enforced-structural",
+            }.get(align_mode, "log-only")
             console(
                 f"Alignment {runtime.asset} {best.direction.value}: "
-                f"HTF={directional_alignment['htf_sync']} "
+                f"HTF(1h)={directional_alignment['htf_sync']} "
                 f"LTF={directional_alignment['ltf_sync']} "
                 f"score={directional_alignment['directional_score']:.1f} "
-                f"→ {directional_alignment['recommendation']} (log-only)"
+                f"→ {directional_alignment['recommendation']} ({mode_label})"
             )
             tier = self.router.route(
                 best.candidate_score, params, strategy=best.strategy_name
@@ -799,6 +1000,9 @@ class SignalGenerationService:
             else:
                 regime_reject = ""
 
+            if align_reject:
+                tier = RoutingTier.REJECT
+
             result = QuantPipelineResult(
                 asset=runtime.asset,
                 trade_date=signal_ts,
@@ -810,6 +1014,7 @@ class SignalGenerationService:
                 routing_tier=tier,
                 rejection_reason=(
                     regime_reject
+                    or align_reject
                     or (
                         f"Score {best.candidate_score:.1f} below threshold"
                         if tier == RoutingTier.REJECT
@@ -835,8 +1040,9 @@ class SignalGenerationService:
                 }
             )
 
-            if tier == RoutingTier.REJECT and regime_reject:
+            if tier == RoutingTier.REJECT and (regime_reject or align_reject):
                 size = self._position_size(best)
+                reject_reason = regime_reject or align_reject
                 self._log_and_shadow(
                     runtime,
                     best,
@@ -844,7 +1050,7 @@ class SignalGenerationService:
                     regime=regime_tag,
                     decision="VETOED",
                     size=size,
-                    veto_reasons=[regime_reject],
+                    veto_reasons=[reject_reason],
                     ts=signal_ts,
                     p_win=self._predict_p_win(
                         symbol=runtime.asset,
@@ -854,7 +1060,7 @@ class SignalGenerationService:
                     ),
                 )
                 console(
-                    f"Signal {runtime.asset}: REJECT {regime_reject} "
+                    f"Signal {runtime.asset}: REJECT {reject_reason} "
                     f"({best.strategy_name} {best.direction.value})"
                 )
                 return result
@@ -1131,6 +1337,7 @@ class SignalGenerationService:
                 symbol=runtime.asset,
                 regime=regime_tag,
                 when=as_of or signal_ts,
+                strategy=best.strategy_name if best is not None else "",
             )
             if hygiene:
                 self._log_and_shadow(
@@ -1362,6 +1569,23 @@ class SignalGenerationService:
                         },
                     )
                     runtime.positions.append(pos)
+                    if best.strategy_name == "liquidity_sweep":
+                        book = runtime.setup_book
+                        side = best.direction.value
+                        st = (
+                            (book.short if side == "Short" else book.long)
+                            if book is not None
+                            else runtime.setup_state
+                        )
+                        self._consume_ls_setup(
+                            runtime,
+                            structure=structure,
+                            params=params,
+                            reason="consumed_executed",
+                            direction=side,
+                            pool_id=str(getattr(st, "sweep_pool_id", "") or ""),
+                            sweep_kind=str(getattr(st, "sweep_kind", "") or ""),
+                        )
                     runtime.journal.append(
                         {
                             "event": "position_opened",

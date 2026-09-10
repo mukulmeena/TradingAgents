@@ -112,6 +112,9 @@ PROP_SERVER_TZ = "Europe/Athens"
 # hour 4 vetoes were +17R shadow → unblocked. Keep hours 1/8 + trend_up__vol_high.
 # Hours are PROP_SERVER_TZ (Europe/Athens), NOT UTC — gate converts as_of → server hour.
 PROP_XAU_BLOCK_HOURS_SERVER: tuple[int, ...] = (1, 8)
+# TP-era regime cluster. Applied to non-LS only. LS17 HOLD: do not copy onto
+# liquidity_sweep until a later cycle has both-half n>=MIN_HALF_N (LS16 n=6
+# both-neg vs LS15 both-pos — reverse, not a freeze).
 PROP_XAU_BLOCK_REGIMES: tuple[str, ...] = ("trend_up__vol_high",)
 # Prop trail arm (cycle 2): was 0.75 — live winners averaged +0.75R on trail
 # vs +1.50R on TP. Arm later so more trades can reach the 1.6R+ target.
@@ -131,7 +134,14 @@ PROP_SWAP_BUFFER_USD = 25.0
 PROP_SWAP_WED_MULT = 3.0
 # Funded news blackout half-window (minutes) around HI events.
 PROP_NEWS_WINDOW_MINUTES = 5
+PROP_NEWS_STALE_DAYS = 7.0
 PROP_NEWS_CALENDAR_PATH = LIVE_ROOT.parent.parent / ".cursor" / "fundingNext" / "news_calendar.json"
+# 30-day inactivity is a warning, not a trade block (blocking would worsen it).
+PROP_INACTIVITY_WARN_DAYS = 25.0
+PROP_INACTIVITY_CRITICAL_DAYS = 30.0
+# Challenge book size for reproduction. Live demo may still be 50k — pass
+# --prop-account-size 100000 when the real challenge account is opened.
+PROP_CHALLENGE_ACCOUNT_SIZE = 100_000.0
 # Ops choice (FN allows weekend hold): flatten Fri before gold close; block
 # new opens until Sunday reopen. Times are UTC (XAUUSD.std last Fri bar ~22:00Z).
 PROP_FLAT_WEEKEND = True

@@ -19,6 +19,7 @@ from typing import Any
 import pandas as pd
 
 from tradingagents.exchange.base import FeeModel, OrderResult, fee_model_for_profile
+from tradingagents.quant.time_contract import series_to_naive_utc
 
 logger = logging.getLogger(__name__)
 
@@ -346,14 +347,44 @@ class MT5ExchangeAdapter:
             )
         # Paper/prop sizer returns risk units (e.g. ounces); MT5 wants lots.
         volume = _units_to_lots(float(quantity), info)
+        contract = float(getattr(info, "trade_contract_size", 0.0) or 1.0)
+        if contract <= 1.0:
+            contract = 1.0
+        order_side = mt5.ORDER_TYPE_BUY if side_u == "BUY" else mt5.ORDER_TYPE_SELL
+        price = float(tick.ask if side_u == "BUY" else tick.bid)
+        size_meta = {
+            "requested_units": float(quantity),
+            "broker_lots": float(volume),
+            "contract_size": contract,
+            "post_round_risk": None,
+        }
         if volume <= 0:
             return OrderResult(
                 ok=False,
                 error=f"volume_rounded_to_zero qty={quantity}",
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
+                raw=size_meta,
             )
-        order_side = mt5.ORDER_TYPE_BUY if side_u == "BUY" else mt5.ORDER_TYPE_SELL
-        price = float(tick.ask if side_u == "BUY" else tick.bid)
+        if not closing and sl > 0:
+            from tradingagents.live.config import PROP_MAX_RISK_DOLLARS_HARD
+
+            approved = abs(float(quantity) * (float(price) - float(sl)))
+            post = _broker_risk_usd(
+                lots=volume, contract=contract, entry=price, stop=sl
+            )
+            size_meta["post_round_risk"] = round(post, 4)
+            size_meta["approved_risk"] = round(approved, 4)
+            cap = min(approved, float(PROP_MAX_RISK_DOLLARS_HARD))
+            if post > cap + 0.01:
+                return OrderResult(
+                    ok=False,
+                    error=(
+                        f"broker_risk_exceeds_budget post={post:.2f} "
+                        f"approved={approved:.2f} cap={cap:.2f}"
+                    ),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    raw=size_meta,
+                )
         request: dict[str, Any] = {
             "action": mt5.TRADE_ACTION_DEAL,
             "symbol": sym,
@@ -394,7 +425,12 @@ class MT5ExchangeAdapter:
             avg_price=float(result.price) if ok else 0.0,
             latency_ms=latency,
             error="" if ok else str(result.comment),
-            raw={"retcode": result.retcode, "comment": result.comment, "order": result.order},
+            raw={
+                "retcode": result.retcode,
+                "comment": result.comment,
+                "order": result.order,
+                **size_meta,
+            },
         )
 
     def close_position(
@@ -696,9 +732,11 @@ class MT5ExchangeAdapter:
 def _units_to_lots(quantity: float, info: Any) -> float:
     """Map risk-model units → broker lots via ``trade_contract_size``.
 
-    Prop/paper sizing uses ``risk_dollars / |entry−stop|`` (e.g. ounces).
-    MT5 ``volume`` is lots; for XAUUSD.std contract size is typically 100.
+    Conservative floor to ``volume_step`` so broker size cannot exceed the
+    approved unit budget. Never round up to ``volume_min``.
     """
+    import math
+
     qty = abs(float(quantity))
     if qty <= 0:
         return 0.0
@@ -708,21 +746,23 @@ def _units_to_lots(quantity: float, info: Any) -> float:
     step = float(getattr(info, "volume_step", 0.01) or 0.01)
     lots = qty / contract if contract > 1.0 else qty
     if step > 0:
-        lots = round(lots / step) * step
-    if lots <= 0:
-        return 0.0
-    if lots < vmin:
+        lots = math.floor((lots / step) + 1e-12) * step
+    if lots <= 0 or lots < vmin:
         return 0.0
     if lots > vmax:
         lots = vmax
     return float(f"{lots:.8f}")
 
 
+def _broker_risk_usd(*, lots: float, contract: float, entry: float, stop: float) -> float:
+    return abs(float(lots) * float(contract) * (float(entry) - float(stop)))
+
+
 def _rates_to_df(rates: Any) -> pd.DataFrame:
     df = pd.DataFrame(rates)
     if df.empty:
         return pd.DataFrame(columns=_OHLCV)
-    df["Date"] = pd.to_datetime(df["time"], unit="s", utc=True)
+    df["Date"] = series_to_naive_utc(pd.to_datetime(df["time"], unit="s", utc=True))
     df = df.rename(
         columns={
             "open": "Open",

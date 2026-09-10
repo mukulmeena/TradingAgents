@@ -116,6 +116,7 @@ class TradeCandidate(BaseModel):
     # 5m refinement (stamped by refine_entry_5m; None = not evaluated)
     entry_5m_confirmed: bool | None = None
     entry_15m: float | None = None
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
 
 
 class FinalDecision(BaseModel):

@@ -84,15 +84,26 @@ class ParameterSet:
 class ParameterManager:
     """Centralized parameter loading and versioning for the quant pipeline."""
 
-    def __init__(self, config_dir: str | Path | None = None):
+    def __init__(
+        self,
+        config_dir: str | Path | None = None,
+        *,
+        enable_strategies: list[str] | None = None,
+        profile: str | None = None,
+    ):
         root = Path(config_dir) if config_dir else Path(__file__).resolve().parent.parent / "config"
         self.config_dir = root
         self.defaults_path = self.config_dir / "defaults.yaml"
         self.assets_dir = self.config_dir / "assets"
         self.symbols_dir = self.config_dir / "symbols"
+        self.profiles_dir = self.config_dir / "profiles"
         self.versions_dir = self.config_dir / "versions"
         self.versions_dir.mkdir(parents=True, exist_ok=True)
         self._cache: dict[str, dict[str, Any]] = {}
+        self.enable_strategies = (
+            list(enable_strategies) if enable_strategies is not None else None
+        )
+        self.profile = (profile or "").strip() or None
 
     def _load_yaml(self, path: Path) -> dict[str, Any]:
         if not path.exists():
@@ -117,10 +128,10 @@ class ParameterManager:
         """Merge defaults + asset-class overrides (+ optional per-symbol and
         strategy slices).
 
-        If an approved version exists for the asset class, that set is used as
-        the live parameter source instead of the raw YAML merge. Per-symbol
-        overrides (``config/symbols/<SYMBOL>.yaml``) are always applied last —
-        they tune e.g. ``scoring.reject_below`` for one market.
+        Merge order: defaults + asset YAML, then symbol identity YAML, then
+        ``config/profiles/<profile>.yaml`` when ``ParameterManager(profile=…)``
+        is set. ``--strategies`` is applied after the profile and can override
+        enabled flags. Per-symbol files must not carry sleeve enablement.
         """
         approved = self.get_approved_set(asset_class)
         if approved is not None:
@@ -143,8 +154,36 @@ class ParameterManager:
             if override:
                 params = _deep_merge(params, override)
 
+        if self.profile:
+            profile_path = self.profiles_dir / f"{self.profile}.yaml"
+            if not profile_path.exists():
+                raise FileNotFoundError(
+                    f"Unknown quant profile {self.profile!r} "
+                    f"(expected {profile_path})"
+                )
+            cache_key = f"profile::{self.profile}"
+            if cache_key not in self._cache:
+                self._cache[cache_key] = self._load_yaml(profile_path)
+            overlay = self._cache[cache_key]
+            if overlay:
+                params = _deep_merge(params, overlay)
+                params["quant_profile"] = self.profile
+
         label = f"{asset_class}:{symbol}" if symbol else asset_class
         _warn_if_atr_rr_impossible(params, label=label)
+
+        if self.enable_strategies is not None:
+            allow = set(self.enable_strategies)
+            strategies = params.setdefault("strategies", {})
+            for name, cfg in list(strategies.items()):
+                if not isinstance(cfg, dict):
+                    continue
+                patched = dict(cfg)
+                patched["enabled"] = name in allow
+                strategies[name] = patched
+            for name in self.enable_strategies:
+                if name not in strategies:
+                    strategies[name] = {"enabled": True}
 
         if strategy is None:
             return params

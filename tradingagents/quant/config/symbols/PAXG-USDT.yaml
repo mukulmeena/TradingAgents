@@ -14,3 +14,4 @@ strategies:
     enabled: false
   trend_pullback:
     enabled: true
+    require_htf_ltf_aligned: true

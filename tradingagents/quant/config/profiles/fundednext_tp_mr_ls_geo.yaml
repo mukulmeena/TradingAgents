@@ -1,0 +1,60 @@
+# Experimental paired-book profile only. Not a challenge candidate.
+# Baseline: fundednext_tp_mr. Added sleeve: frozen LS17-GEO.
+# Do not copy these LS flags into XAUUSD.yaml or fundednext_tp_mr.yaml.
+
+profile: fundednext_tp_mr_ls_geo
+asset_class: gold
+
+scoring:
+  reject_below: 63
+
+risk:
+  min_risk_reward: 1.6
+  atr_stop_multiplier: 2.5
+  atr_target_multiplier: 4.0
+
+strategies:
+  trend_pullback:
+    enabled: true
+    require_htf_ltf_aligned: true
+    require_ltf_aligned: false
+  range_mean_reversion:
+    enabled: true
+    reject_below: 55
+    atr_stop_multiplier: 1.0
+    use_bollinger_extreme: true
+  breakout:
+    enabled: false
+  volatility_expansion:
+    enabled: false
+  liquidity_sweep:
+    enabled: true
+    reject_below: 55
+    expire_bars: 8
+    stop_buffer_atr: 0.1
+    require_bias_aligned: true
+    require_htf_ltf_aligned: false
+    require_ltf_aligned: false
+    require_structural_aligned: true
+    family_mode: external_reversal
+    target_policy: nearest_internal
+    require_geometry_ready: true
+    confirm_timeframe: 5m
+    min_range_ratio: 0.0
+    min_body_ratio: 0.0
+    min_stop_bps: 15.0
+    use_edge_store: false
+    edge_min_n: 5
+    edge_min_exp: 0.0
+    max_setups_per_side: 1
+    scoring:
+      weights:
+        trend_quality: 0.0
+        ema_alignment: 0.0
+        adx_strength: 0.0
+        volume_confirmation: 0.0
+        volatility_quality: 0.15
+        setup_quality: 0.30
+        market_structure: 0.25
+        sr_alignment: 0.20
+        timeframe_alignment: 0.10

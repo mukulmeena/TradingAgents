@@ -1,0 +1,104 @@
+{
+  "source_run": "bt-6m-prop-xau-ls-c5-fn",
+  "key": "sweep_kind",
+  "note": "Allow if n>=edge_min_n and exp>edge_min_exp (YAML). Fail-closed on missing kind.",
+  "n_executed": 69,
+  "edges": [
+    {
+      "kind": "asia_high",
+      "n": 2,
+      "exp": 1.437,
+      "tot_r": 2.874,
+      "pf": 46.978,
+      "wr": 0.5
+    },
+    {
+      "kind": "asia_low",
+      "n": 1,
+      "exp": 2.149,
+      "tot_r": 2.149,
+      "pf": 999.0,
+      "wr": 1.0
+    },
+    {
+      "kind": "h1_swing_high",
+      "n": 10,
+      "exp": 0.5689,
+      "tot_r": 5.689,
+      "pf": 3.546,
+      "wr": 0.6
+    },
+    {
+      "kind": "h1_swing_low",
+      "n": 10,
+      "exp": -0.4542,
+      "tot_r": -4.542,
+      "pf": 0.0,
+      "wr": 0.0
+    },
+    {
+      "kind": "london_high",
+      "n": 2,
+      "exp": -0.0625,
+      "tot_r": -0.125,
+      "pf": 0.0,
+      "wr": 0.0
+    },
+    {
+      "kind": "london_low",
+      "n": 3,
+      "exp": -0.1408,
+      "tot_r": -0.423,
+      "pf": 0.796,
+      "wr": 0.3333
+    },
+    {
+      "kind": "ny_low",
+      "n": 1,
+      "exp": 0.3479,
+      "tot_r": 0.348,
+      "pf": 999.0,
+      "wr": 1.0
+    },
+    {
+      "kind": "pdh",
+      "n": 2,
+      "exp": -1.0425,
+      "tot_r": -2.085,
+      "pf": 0.0,
+      "wr": 0.0
+    },
+    {
+      "kind": "pdl",
+      "n": 6,
+      "exp": 0.8674,
+      "tot_r": 5.204,
+      "pf": 84.28,
+      "wr": 0.8333
+    },
+    {
+      "kind": "swing_high",
+      "n": 11,
+      "exp": 0.3059,
+      "tot_r": 3.365,
+      "pf": 3.455,
+      "wr": 0.4545
+    },
+    {
+      "kind": "swing_low",
+      "n": 13,
+      "exp": -0.0174,
+      "tot_r": -0.226,
+      "pf": 0.965,
+      "wr": 0.2308
+    },
+    {
+      "kind": "unknown",
+      "n": 8,
+      "exp": 0.5605,
+      "tot_r": 4.484,
+      "pf": 4.588,
+      "wr": 0.375
+    }
+  ]
+}
